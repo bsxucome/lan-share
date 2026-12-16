@@ -1,0 +1,15 @@
+{
+  "name": "lan-share-local",
+  "version": "1.3.1",
+  "private": true,
+  "scripts": {
+    "start": "node server.cjs",
+    "build:windows": "node build-windows.cjs"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "devDependencies": {
+    "postject": "1.0.0-alpha.6"
+  }
+}

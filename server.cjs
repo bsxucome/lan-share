@@ -1,0 +1,537 @@
+const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
+const fs = require("node:fs");
+const fsp = require("node:fs/promises");
+const { randomBytes } = require("node:crypto");
+const { execFile } = require("node:child_process");
+const { promisify } = require("node:util");
+const { pipeline } = require("node:stream/promises");
+const sea = require("node:sea");
+
+const exec = promisify(execFile);
+const headless = process.argv.includes("--headless");
+const launchBrowser = !headless && !process.argv.includes("--no-open");
+const inbox = path.join(process.env.LAN_SHARE_INBOX || path.join(os.homedir(), "Downloads"), "局域网分享");
+const chunkSize = 4 * 1024 * 1024;
+const adminKey = randomBytes(32).toString("hex");
+let session = null;
+let changingSession = false;
+let choosing = false;
+
+const assets = new Map([
+  ["/", ["index.html", "text/html; charset=utf-8"]],
+  ["/app.css", ["app.css", "text/css; charset=utf-8"]],
+  ["/app.js", ["app.js", "text/javascript; charset=utf-8"]],
+  ["/qr.js", ["qr.js", "text/javascript; charset=utf-8"]],
+  ["/icon.svg", ["icon.svg", "image/svg+xml"]],
+].map(([route, [name, type]]) => [
+  route,
+  {type, content: sea.isSea() ? Buffer.from(sea.getAsset(name)) : fs.readFileSync(path.join(__dirname, "web", name))},
+]));
+
+class RequestError extends Error {
+  constructor(status, message, fields = {}) {
+    super(message);
+    this.status = status;
+    this.fields = fields;
+  }
+}
+
+const ipv4 = address => address.split(".").reduce((result, octet) => (result << 8) | Number(octet), 0);
+function privateIPv4(address) {
+  const parts = address.split(".").map(Number);
+  return parts[0] === 10 || (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
+    (parts[0] === 192 && parts[1] === 168);
+}
+function interfaces() {
+  return Object.entries(os.networkInterfaces()).flatMap(([label, entries]) =>
+    entries.filter(entry => !entry.internal && entry.family === "IPv4" && privateIPv4(entry.address))
+      .map(entry => ({label, address: entry.address, netmask: entry.netmask}))
+  );
+}
+
+function json(res, status, data) {
+  const bytes = Buffer.from(JSON.stringify(data));
+  res.writeHead(status, {"Content-Type": "application/json; charset=utf-8", "Content-Length": bytes.length});
+  res.end(bytes);
+}
+
+function headers(res) {
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+  res.setHeader("X-Frame-Options", "DENY");
+}
+
+function serveAsset(req, res, route) {
+  const asset = assets.get(route);
+  if (!asset || !["GET", "HEAD"].includes(req.method)) return false;
+  res.writeHead(200, {"Content-Type": asset.type, "Content-Length": asset.content.length});
+  res.end(req.method === "HEAD" ? undefined : asset.content);
+  return true;
+}
+
+function listener(handler) {
+  const server = http.createServer((req, res) => {
+    headers(res);
+    Promise.resolve().then(() => handler(req, res)).catch(error => {
+      if (res.destroyed || res.writableEnded) return;
+      if (res.headersSent) return res.destroy();
+      if (error instanceof RequestError) return json(res, error.status, {error: error.message, ...error.fields});
+      console.error(error.code || error.name, error.message);
+      json(res, error.code === "ENOSPC" ? 507 : 500, {
+        error: error.code === "ENOSPC" ? "电脑磁盘空间不足" : "操作未完成，请重试",
+      });
+    });
+  });
+  server.requestTimeout = 120000;
+  server.headersTimeout = 15000;
+  return server;
+}
+
+async function bind(server, port, host) {
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+}
+
+async function readBody(req, limit) {
+  const length = Number(req.headers["content-length"]);
+  if (!Number.isSafeInteger(length) || length < 0 || length > limit) {
+    req.resume();
+    throw new RequestError(413, "请求过大或长度无效");
+  }
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > length) throw new RequestError(413, "长度无效");
+    chunks.push(chunk);
+  }
+  if (size !== length || !req.complete) throw new RequestError(400, "数据接收不完整");
+  return Buffer.concat(chunks, size);
+}
+
+async function readJson(req) {
+  if (!req.headers["content-type"]?.startsWith("application/json")) throw new RequestError(415, "请求格式不正确");
+  const body = await readBody(req, 64 * 1024);
+  try { return JSON.parse(body); }
+  catch { throw new RequestError(400, "请求格式不正确"); }
+}
+
+function safeName(value) {
+  const cleaned = String(value ?? "").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim()
+    .replace(/^[. ]+|[. ]+$/g, "").replace(/[\uD800-\uDFFF]/gu, "_").slice(0, 164).toWellFormed();
+  if (!cleaned) return "文件";
+  return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(cleaned) ? "_" + cleaned : cleaned;
+}
+
+function disposition(name) {
+  const ascii = name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+  const utf8 = encodeURIComponent(name).replace(/['()*]/g, character => "%" + character.charCodeAt(0).toString(16));
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${utf8}`;
+}
+
+function newFile(kind, name, size, filename) {
+  return {id: randomBytes(16).toString("hex"), kind, name, size, filename, offset: 0,
+    status: kind === "out" ? "ready" : "paused"};
+}
+
+function fileView(file) {
+  const {id, kind, name, size, offset} = file;
+  const status = file.status === "active" && file.kind !== "out" && !file.busy && Date.now() - file.lastChunk > 4500
+    ? "paused" : file.status;
+  return {id, kind, name, size, offset, status};
+}
+
+function state(active, admin) {
+  const files = active ? [...active.files.values()].reverse().filter(file => admin || file.kind !== "stage") : [];
+  return {
+    active: Boolean(active),
+    linked: Boolean(active && Date.now() - active.lastSeen < 10500),
+    url: admin ? active?.url : undefined,
+    files: files.map(fileView),
+    inbox: admin ? inbox : undefined,
+    addresses: admin ? interfaces() : undefined,
+  };
+}
+
+function stillActive(active) {
+  if (active !== session || active.closing) throw new RequestError(410, "分享已结束");
+}
+
+async function beginShare(address) {
+  if (session || changingSession) throw new RequestError(409, "已有分享开启");
+  const adapter = interfaces().find(item => item.address === address);
+  if (!adapter) throw new RequestError(400, "请选择可用的局域网地址");
+  changingSession = true;
+  let temp;
+  try {
+    await fsp.mkdir(inbox, {recursive: true});
+    temp = await fsp.mkdtemp(path.join(inbox, ".未完成-"));
+    const active = {
+      key: randomBytes(24).toString("hex"),
+      adapter, temp, files: new Map(), uploads: new Map(), pending: new Set(), lastSeen: 0, closing: false,
+    };
+    active.server = listener((req, res) => lanRequest(active, req, res));
+    await bind(active.server, 0, adapter.address);
+    active.host = `${adapter.address}:${active.server.address().port}`;
+    active.url = `http://${active.host}/s/${active.key}`;
+    session = active;
+  } catch (error) {
+    if (temp) await fsp.rm(temp, {recursive: true, force: true});
+    throw error;
+  } finally {
+    changingSession = false;
+  }
+}
+
+async function endShare() {
+  const active = session;
+  if (!active) return;
+  changingSession = true;
+  active.closing = true;
+  session = null;
+  try {
+    const closed = new Promise(resolve => active.server.close(resolve));
+    active.server.closeAllConnections();
+    await closed;
+    await Promise.allSettled([...active.pending]);
+    await fsp.rm(active.temp, {recursive: true, force: true, maxRetries: 2});
+  } finally {
+    changingSession = false;
+  }
+}
+
+async function runWindowsHelper(args, timeout) {
+  const temporary = await fsp.mkdtemp(path.join(os.tmpdir(),"LanSharePicker-"));
+  try {
+    const picker = path.join(temporary,"LanSharePicker.exe");
+    await fsp.writeFile(picker,Buffer.from(sea.getAsset("LanSharePicker.exe")),{flag:"wx"});
+    return await exec(picker,args,{windowsHide:false,maxBuffer:1024 * 1024,timeout});
+  } finally {
+    await fsp.rm(temporary,{recursive:true,force:true,maxRetries:2}).catch(() => {});
+  }
+}
+
+async function pickFiles() {
+  if (!sea.isSea()) throw new RequestError(503, "可使用浏览器选取文件");
+  try {
+    const {stdout} = await runWindowsHelper([],600000);
+    const selected = JSON.parse(stdout.trim());
+    if (!Array.isArray(selected) || selected.some(filename => typeof filename !== "string")) {
+      throw new Error("Invalid picker response");
+    }
+    return selected;
+  } catch (error) {
+    console.error("Windows file picker:", error.stderr?.trim() || error.code || error.message);
+    throw new RequestError(503, "文件窗口未能打开，可使用浏览器选取");
+  }
+}
+
+async function openInExplorer(filename, reveal) {
+  if (headless) return;
+  try {
+    if (sea.isSea()) {
+      await runWindowsHelper([reveal ? "--reveal" : "--folder",filename],12000);
+    } else {
+      const explorer = path.join(process.env.WINDIR || "C:/Windows","explorer.exe");
+      const args = [reveal ? "/select," + filename : filename];
+      const child = require("node:child_process").spawn(explorer,args,{detached:true,stdio:"ignore"});
+      await new Promise((resolve,reject) => {
+        child.once("error",reject);
+        child.once("spawn",resolve);
+      });
+      child.unref();
+    }
+  } catch (error) {
+    console.error("Windows Explorer:",error.stderr?.trim() || error.code || error.message);
+    throw new RequestError(503,"无法打开资源管理器",{path:filename});
+  }
+}
+
+async function offerPaths(active, filenames) {
+  const offered = [];
+  for (const filename of filenames) {
+    stillActive(active);
+    const stat = await fsp.stat(filename);
+    if (!stat.isFile() || !Number.isSafeInteger(stat.size)) continue;
+    stillActive(active);
+    const file = newFile("out", safeName(path.basename(filename)), stat.size, filename);
+    file.mtime = stat.mtimeMs;
+    active.files.set(file.id, file);
+    offered.push(fileView(file));
+  }
+  return offered;
+}
+
+async function reserveUpload(active, fields, kind) {
+  const {size, key} = fields ?? {};
+  if (!Number.isSafeInteger(size) || size < 0 || typeof key !== "string" || !/^[a-zA-Z0-9_-]{12,100}$/.test(key)) {
+    throw new RequestError(400, "文件信息不正确");
+  }
+  const name = safeName(fields.name);
+  const uploadKey = `${kind}:${key}:${size}:${name}`;
+  const existing = active.uploads.get(uploadKey);
+  if (existing) return existing;
+  const file = newFile(kind, name, size);
+  file.filename = path.join(active.temp, file.id);
+  await fsp.writeFile(file.filename, "", {flag: "wx"});
+  stillActive(active);
+  const prior = active.uploads.get(uploadKey);
+  if (prior) {
+    await fsp.unlink(file.filename);
+    return prior;
+  }
+  active.uploads.set(uploadKey, file);
+  active.files.set(file.id, file);
+  return file;
+}
+
+async function storeCompleted(active, file) {
+  if (file.kind === "stage") {
+    const stat = await fsp.stat(file.filename);
+    file.mtime = stat.mtimeMs;
+    file.kind = "out";
+    file.status = "ready";
+    file.offset = 0;
+    return;
+  }
+  const parsed = path.parse(file.name);
+  for (let suffix = 0; suffix < 10000; suffix++) {
+    const name = suffix === 0 ? file.name : `${parsed.name} (${suffix})${parsed.ext}`;
+    const destination = path.join(inbox, name);
+    try {
+      try { await fsp.link(file.filename, destination); }
+      catch (error) {
+        if (!["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV"].includes(error.code)) throw error;
+        await fsp.copyFile(file.filename, destination, fs.constants.COPYFILE_EXCL);
+      }
+      await fsp.unlink(file.filename).catch(() => {});
+      file.filename = destination;
+      file.name = name;
+      file.status = "done";
+      return;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+    }
+  }
+  throw new RequestError(507, "同名文件过多");
+}
+
+async function acceptChunk(active, file, req) {
+  if (file.busy) {
+    req.resume();
+    throw new RequestError(409, "文件正在接收", {offset: file.offset});
+  }
+  if (file.status === "done" || file.kind === "out") {
+    req.resume();
+    return fileView(file);
+  }
+  const offset = Number(req.headers["x-file-offset"]);
+  if (!Number.isSafeInteger(offset) || offset !== file.offset) {
+    req.resume();
+    throw new RequestError(409, "传输位置已更新", {offset: file.offset});
+  }
+  file.busy = true;
+  file.status = "active";
+  let stored = false;
+  try {
+    const bytes = await readBody(req, Math.min(chunkSize, file.size - offset));
+    stillActive(active);
+    if (bytes.length === 0 && offset !== file.size) throw new RequestError(400, "文件块为空");
+    const fd = await fsp.open(file.filename, "r+");
+    try {
+      let written = 0;
+      while (written < bytes.length) {
+        const result = await fd.write(bytes, written, bytes.length - written, offset + written);
+        if (!result.bytesWritten) throw new RequestError(507, "无法写入文件");
+        written += result.bytesWritten;
+      }
+    } finally {
+      await fd.close();
+    }
+    file.offset = offset + bytes.length;
+    if (file.offset === file.size) await storeCompleted(active, file);
+    file.lastChunk = Date.now();
+    stored = true;
+    return fileView(file);
+  } finally {
+    file.busy = false;
+    if (!stored && file.status === "active") file.status = "paused";
+  }
+}
+
+function tracked(active, promise) {
+  active.pending.add(promise);
+  return promise.finally(() => active.pending.delete(promise));
+}
+
+function byteRange(header, size) {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header);
+  if (!match || size === 0 || (!match[1] && !match[2])) return null;
+  const from = match[1] ? Number(match[1]) : Math.max(0, size - Number(match[2]));
+  const to = match[1] && match[2] ? Math.min(size - 1, Number(match[2])) : size - 1;
+  return Number.isSafeInteger(from) && from >= 0 && from <= to && to < size ? {from, to} : null;
+}
+
+async function download(active, file, req, res) {
+  const fd = await fsp.open(file.filename, "r").catch(() => null);
+  if (!fd) throw new RequestError(404, "源文件已移动");
+  let watching = false;
+  try {
+    const stat = await fd.stat();
+    if (stat.size !== file.size || stat.mtimeMs !== file.mtime) throw new RequestError(409, "源文件已更改，请重新分享");
+    const etag = `"${file.id}"`;
+    const range = req.headers.range && (!req.headers["if-range"] || req.headers["if-range"] === etag)
+      ? byteRange(req.headers.range, file.size) : undefined;
+    if (range === null) {
+      res.writeHead(416, {"Content-Range": `bytes */${file.size}`});
+      return res.end();
+    }
+    const {from, to} = range || {from: 0, to: file.size - 1};
+    const length = to - from + 1;
+    res.setHeader("Accept-Ranges", "bytes");
+    res.setHeader("ETag", etag);
+    res.setHeader("Content-Disposition", disposition(file.name));
+    res.setHeader("Content-Type", "application/octet-stream");
+    res.setHeader("Content-Length", length);
+    if (range) res.setHeader("Content-Range", `bytes ${from}-${to}/${file.size}`);
+    res.writeHead(range ? 206 : 200);
+    if (req.method === "HEAD") return res.end();
+    if (!length) {
+      file.status = "done";
+      return res.end();
+    }
+    watching = true;
+    file.connections = (file.connections || 0) + 1;
+    if (file.connections === 1) file.offset = from;
+    file.status = "active";
+    const stream = fd.createReadStream({start: from, end: to, autoClose: false});
+    stream.on("data", () => {
+      active.lastSeen = Date.now();
+      file.offset = Math.max(file.offset, from + stream.bytesRead);
+    });
+    await pipeline(stream, res);
+    if (res.writableFinished && to === file.size - 1) file.status = "done";
+  } finally {
+    if (watching) {
+      file.connections--;
+      if (!file.connections && file.status === "active") file.status = "paused";
+    }
+    await fd.close().catch(() => {});
+  }
+}
+
+async function api(active, admin, route, req, res) {
+  const method = req.method;
+  if (route === "/state" && method === "GET") return json(res, 200, state(active, admin));
+  if (admin && route === "/start" && method === "POST") {
+    await beginShare((await readJson(req))?.address);
+    return json(res, 200, state(session, true));
+  }
+  if (admin && route === "/end" && method === "POST") {
+    await endShare();
+    return json(res, 200, state(null, true));
+  }
+  if (admin && route === "/folder" && method === "POST") {
+    await fsp.mkdir(inbox, {recursive: true});
+    await openInExplorer(inbox,false);
+    return json(res, 200, {path: inbox});
+  }
+  if (!active) throw new RequestError(410, "分享未开启");
+  stillActive(active);
+  const reveal = admin && method === "POST" && /^\/reveal\/([a-f0-9]{32})$/.exec(route);
+  if (reveal) {
+    const file = active.files.get(reveal[1]);
+    if (!file || file.kind !== "in" || file.status !== "done") throw new RequestError(404,"这条记录没有已接收的文件");
+    const stat = await fsp.stat(file.filename).catch(error => {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+      throw error;
+    });
+    if (!stat?.isFile()) throw new RequestError(404,"文件已移动或删除，可从接收目录查看");
+    await openInExplorer(file.filename,true);
+    return json(res,200,{path:file.filename});
+  }
+  if (admin && route === "/pick" && method === "POST") {
+    if (choosing) throw new RequestError(409, "文件选择窗口已打开");
+    choosing = true;
+    try {
+      const filenames = headless ? (await readJson(req)).paths : await pickFiles();
+      return json(res, 200, {files: await offerPaths(active, filenames)});
+    } finally {
+      choosing = false;
+    }
+  }
+  if (route === "/upload" && method === "POST") {
+    const fields = await readJson(req);
+    stillActive(active);
+    const file = await tracked(active, reserveUpload(active, fields, admin ? "stage" : "in"));
+    return json(res, 200, fileView(file));
+  }
+  const match = /^\/(upload|download)\/([a-f0-9]{32})$/.exec(route);
+  const file = match && active.files.get(match[2]);
+  if (file && match[1] === "upload" && method === "PUT" && (admin ? file.kind === "stage" || file.kind === "out" : file.kind === "in")) {
+    return json(res, 200, await tracked(active, acceptChunk(active, file, req)));
+  }
+  if (!admin && file?.kind === "out" && match[1] === "download" && ["GET", "HEAD"].includes(method)) {
+    return tracked(active, download(active, file, req, res));
+  }
+  throw new RequestError(404, "找不到文件或操作");
+}
+
+function lanRequest(active, req, res) {
+  const {address, netmask} = active.adapter;
+  if (req.headers.host !== active.host || (ipv4(req.socket.remoteAddress) & ipv4(netmask)) !== (ipv4(address) & ipv4(netmask))) {
+    throw new RequestError(403, "仅允许当前局域网设备连接");
+  }
+  const route = req.url.split("?")[0];
+  const prefix = "/s/" + active.key;
+  if (route === prefix || route.startsWith(prefix + "/api/")) {
+    active.lastSeen = Date.now();
+    if (route === prefix && serveAsset(req, res, "/")) return;
+    return api(active, false, route.slice(prefix.length + 4), req, res);
+  }
+  if (route !== "/" && serveAsset(req, res, route)) return;
+  throw new RequestError(404, "分享链接无效");
+}
+
+async function main() {
+  const control = listener((req, res) => {
+    if (req.headers.host !== `127.0.0.1:${control.address().port}`) throw new RequestError(403, "此页面仅供本机管理");
+    const route = req.url.split("?")[0];
+    if (serveAsset(req, res, route)) return;
+    if (!route.startsWith("/api/") || req.headers.authorization !== "Bearer " + adminKey) {
+      throw new RequestError(403, "无法访问管理页面");
+    }
+    return api(session, true, route.slice(4), req, res);
+  });
+  await bind(control, 0, "127.0.0.1");
+  const url = `http://127.0.0.1:${control.address().port}/#${adminKey}`;
+  console.log(url);
+  console.log("局域网分享正在运行。关闭此窗口将结束分享。");
+  if (launchBrowser) {
+    const launcher = require("node:child_process").spawn("rundll32.exe", ["url.dll,FileProtocolHandler", url], {stdio: "ignore", detached: true, windowsHide: true});
+    launcher.on("error", () => console.error("请在浏览器中打开上面的本机地址。"));
+    launcher.unref();
+  }
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.once(signal, async () => {
+      control.close();
+      control.closeAllConnections();
+      try { await endShare(); }
+      finally { process.exit(0); }
+    });
+  }
+}
+
+main().catch(error => {
+  console.error("无法启动局域网分享", error.message);
+  process.exit(1);
+});

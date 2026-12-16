@@ -1,0 +1,532 @@
+(() => {
+  const host = document.getElementById("app");
+  const picker = document.getElementById("file-picker");
+  const dialog = document.getElementById("modal");
+  const notice = document.getElementById("notice");
+  const prefix = location.pathname === "/" ? "" : location.pathname;
+  const mobile = Boolean(prefix);
+  const android = mobile && navigator.userAgent.includes("LanShareAndroid/");
+  const nativeDownloads = android && navigator.userAgent.includes("LanShareNativeDownloads/1");
+  const escaped = {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"};
+  const safe = text => String(text).replace(/[&<>"']/g, char => escaped[char]);
+  const icons = {
+    qr:'<path d="M3 9V4h5m8 0h5v5m0 6v5h-5m-8 0H3v-5M7 12h10"/>',
+    code:'<path d="M3 3h6v6H3zm12 0h6v6h-6zM3 15h6v6H3zm12 0h2v2h-2zm4 4h2v2h-2z"/>',
+    chevron:'<path d="m9 5 7 7-7 7"/>',
+    upload:'<path d="M12 16V4m-4 4 4-4 4 4M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>',
+    tray:'<path d="M3 14h5l2 3h4l2-3h5m-18 0 3-7h12l3 7v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/>',
+    end:'<path d="M10 17H5V7h5m5 2 3 3-3 3m-6-3h9"/>',
+    more:'<path d="M5 12h.01m7 0h.01m7 0h.01" stroke-width="3" stroke-linecap="round"/>',
+    folder:'<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+    file:'<path d="M6 3h7l5 5v13H6zm7 0v6h5m-9 4h6m-6 4h5"/>',
+    video:'<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3z"/>',
+    image:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m3 17 5-5 4 4 4-6 5 5m-13-6h.01"/>',
+    archive:'<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M10 4v6h4V4m-4 11h4"/>',
+    out:'<path d="M6 18 18 6M8 6h10v10"/>',
+    in:'<path d="M18 6 6 18m0-10v10h10"/>',
+    check:'<path d="m5 12 4 4L19 6"/>',
+    copy:'<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+  };
+  const icon = name => `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
+  const appTitle = '<h1><img src="/icon.svg" width="32" height="32" alt="">局域网分享</h1>';
+  const tile = name => `<span class="tile">${icon(name)}</span>`;
+  const button = (label, action, options = {}) => {
+    const {type = "", glyph = "", iconOnly = false, value = "", pressed, expanded, disabled = false, trailing = ""} = options;
+    const accessibleName = iconOnly ? ` aria-label="${label}"${mobile ? "" : ` title="${label}"`}` : "";
+    return `<button type="button" class="${type}${iconOnly ? " icon-button" : ""}" data-action="${action}" data-value="${value}"${accessibleName}${typeof pressed === "boolean" ? ` aria-pressed="${pressed}"` : ""}${typeof expanded === "boolean" ? ` aria-expanded="${expanded}" aria-controls="qr-box"` : ""}${disabled ? " disabled" : ""}>${glyph ? icon(glyph) : ""}${iconOnly ? "" : label}${trailing ? `<span class="trailing-icon">${icon(trailing)}</span>` : ""}</button>`;
+  };
+
+  const jobByKey = new Map();
+  const downloadClicks = new Map();
+  const chunkSize = 4 * 1024 * 1024;
+  const clientKey = randomKey();
+  let browserKey = clientKey;
+  try {
+    browserKey = localStorage.getItem("lan-share-client") || clientKey;
+    localStorage.setItem("lan-share-client", browserKey);
+  } catch (error) {}
+  let adminKey = "";
+  if (!mobile) {
+    adminKey = location.hash.slice(1) || sessionStorage.getItem("lan-share-admin") || "";
+    if (location.hash) {
+      sessionStorage.setItem("lan-share-admin", adminKey);
+      history.replaceState(null, "", "/");
+    }
+  }
+  let current = {active: false, files: [], addresses: []};
+  let receivedState = false;
+  let networkDown = false;
+  let terminal = false;
+  let polling = false;
+  let qrOpen = false;
+  let choosingNative = false;
+  let uploadsRunning = 0;
+  let tab = "receive";
+  let signature = "";
+  let noticeTime;
+  let dragDepth = 0;
+  host.classList.toggle("mobile", mobile);
+
+  function randomKey() {
+    return Array.from(crypto.getRandomValues(new Uint8Array(12)), byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+  function wait(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+  function showNotice(message) {
+    clearTimeout(noticeTime);
+    notice.value = message;
+    notice.hidden = false;
+    noticeTime = setTimeout(() => { notice.hidden = true; }, 3500);
+  }
+  async function api(route, method = "GET", payload, custom = {}) {
+    const headers = {...custom};
+    if (!mobile) headers.Authorization = "Bearer " + adminKey;
+    if (payload !== undefined && !(payload instanceof Blob)) {
+      headers["Content-Type"] = "application/json";
+      payload = JSON.stringify(payload);
+    }
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let timeout;
+    try {
+      const expired = new Promise((resolve,reject) => {
+        timeout = setTimeout(() => {
+          if (controller) controller.abort();
+          reject(new Error("连接超时"));
+        }, route === "/pick" ? 900000 : 18000);
+      });
+      const request = fetch(prefix + "/api" + route, {method,headers,body:payload,cache:"no-store",
+        signal:controller ? controller.signal : undefined});
+      const response = await Promise.race([request,expired]);
+      const data = await response.json();
+      if (!response.ok) throw Object.assign(new Error(data.error || "操作失败"), {status:response.status, offset:data.offset});
+      return data;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  function sizeText(size) {
+    if (size < 1024) return size + " B";
+    if (size < 1024 ** 2) return (size / 1024).toFixed(1) + " KB";
+    if (size < 1024 ** 3) return (size / 1024 ** 2).toFixed(1) + " MB";
+    return (size / 1024 ** 3).toFixed(2) + " GB";
+  }
+
+  function showProgress(file) {
+    return file.status !== "done" && (file.kind !== "out" || file.status !== "ready");
+  }
+
+  function wantedDownload(file) {
+    return mobile && file.kind === "out" && file.status !== "done" && !downloadClicks.has(file.id);
+  }
+
+  function fileGlyph(name) {
+    if (/\.(mp4|mov|mkv|webm|avi|m4v|3gp)$/i.test(name)) return "video";
+    if (/\.(png|jpe?g|heic|gif|webp|bmp|avif)$/i.test(name)) return "image";
+    if (/\.(zip|7z|rar|tar|gz)$/i.test(name)) return "archive";
+    return "file";
+  }
+
+  function row(file) {
+    const desktop = !mobile;
+    let action = "";
+    if (wantedDownload(file)) {
+      action = button(file.status === "paused" ? "继续" : android ? "接收" : "下载", "download",
+        {type:"soft", value:file.id});
+    } else if (desktop && file.status === "ready") {
+      action = '<span class="meta">待接收</span>';
+    } else if (file.status === "done") {
+      action = desktop && file.kind === "in"
+        ? button("在资源管理器中定位文件","reveal",{glyph:"folder",iconOnly:true,value:file.id})
+        : `<span class="success" role="img" aria-label="已传输">${icon("check")}</span>`;
+    } else if (file.status === "paused" && file.kind !== "out" && ![...jobByKey.values()].some(job => job.id === file.id)) {
+      action = button("重选续传", "select", {value:file.id});
+    }
+    const direction = desktop ? `<span role="img" aria-label="${file.kind === "in" ? "接收" : "发送"}">${icon(file.kind === "in" ? "in" : "out")}</span> ` : "";
+    return `<li class="record" data-file="${file.id}">
+      ${tile(fileGlyph(file.name))}<div><strong>${safe(file.name)}</strong><span class="size">${direction}${sizeText(file.size)}</span></div>
+      ${action}
+      ${showProgress(file) ? `<div class="progress-row">
+        <div class="meter" role="progressbar" aria-label="${safe(file.name)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></div>
+        <span class="progress-text"></span>
+      </div>` : ""}
+    </li>`;
+  }
+
+  function list(files, empty) {
+    return files.length ? `<ul class="list">${files.map(row).join("")}</ul>` : `<p class="empty">${tile("tray")}${empty}</p>`;
+  }
+
+  function qr(value) {
+    if (!value || !window.qrcodegen) return "";
+    const code = qrcodegen.QrCode.encodeText(value, qrcodegen.QrCode.Ecc.MEDIUM);
+    const quiet = 4;
+    const size = code.size + quiet * 2;
+    let drawing = "";
+    for (let y = 0; y < code.size; y++) {
+      for (let x = 0; x < code.size; x++) {
+        if (code.getModule(x,y)) drawing += `M${x + quiet} ${y + quiet}h1v1h-1z`;
+      }
+    }
+    return `<svg class="qr" viewBox="0 0 ${size} ${size}" role="img" aria-label="局域网连接二维码"><path fill="currentColor" shape-rendering="crispEdges" d="${drawing}"/></svg>`;
+  }
+
+  function desktopView() {
+    const {active, linked, url, addresses, files} = current;
+    let panel;
+    if (!active) {
+      const options = addresses.map(entry => `<option value="${safe(entry.address)}">${safe(entry.label)} · ${safe(entry.address)}</option>`).join("");
+      panel = `<section class="intro">
+        ${tile("qr")}<h2>开启局域网分享</h2>
+        ${options ? `<div class="network-choices">
+          <select aria-label="局域网地址" id="adapter">${options}</select>
+          ${button("开启分享","start",{type:"primary"})}
+        </div>` : `<p>连接 Wi-Fi 或有线网络后重试。</p>${button("刷新","refresh")}`}
+      </section>`;
+    } else {
+      const expanded = !linked || qrOpen;
+      panel = `<div class="workspace">
+        <aside class="pair" aria-label="手机连接">
+          <div class="device-line"><h2>${linked ? "安卓手机" : "手机连接"}</h2>
+            <span class="device-status">${linked ? "已连接" : "待扫码"}</span></div>
+          ${linked ? button("连接码","qr",{type:"pair-toggle",glyph:"code",trailing:"chevron",expanded}) :
+            `<div class="pair-toggle">${icon("code")}连接码</div>`}
+          <div class="qr-box" id="qr-box"${expanded ? "" : " hidden"}>
+            ${expanded ? qr(url) + button("连接地址","address",{type:"pair-address",glyph:"copy"}) : ""}
+          </div>
+        </aside>
+        <section class="transfer-board" aria-labelledby="transfer-heading">
+          <div class="section-head"><h2 id="transfer-heading">文件传输</h2>
+            <div class="board-actions">${button("接收目录","folder",{type:"quiet",glyph:"folder",iconOnly:true})}
+            ${button("更多发送方式","choose-options",{type:"quiet",glyph:"more",iconOnly:true})}</div></div>
+          <div class="drop" aria-label="发送到手机，支持拖入文件">
+            ${tile("upload")}
+            <strong class="drop-label">拖入文件</strong>
+            ${button("发送文件","select",{type:"primary"})}
+          </div>
+          <div class="section-head history-head"><h3>传输记录</h3></div>
+          ${list(files,"暂无传输")}
+        </section>
+      </div>`;
+    }
+    if (terminal) panel = '<p class="empty">请从 Windows 程序打开管理页。</p>';
+    else if (networkDown) panel = '<p class="empty">本机程序已断开，正在重连…</p>' + panel;
+    else if (!receivedState) panel = '<p class="empty">正在连接…</p>';
+    return `<header class="chrome"><div class="chrome-inner">${appTitle}
+      <div class="tools">${active ? button("结束分享","end",{type:"quiet",glyph:"end"}) : ""}</div></div></header>
+      <div class="body">${panel}</div>`;
+  }
+
+  function mobileView() {
+    if (terminal || !receivedState) {
+      const message = terminal ? "分享已结束，请重新扫码。" : networkDown ? "暂时连不上电脑，正在重试…" : "正在连接…";
+      return `${android && !nativeDownloads ? "" : `<header class="chrome"><div class="chrome-inner">${appTitle}</div></header>`}
+        <div class="body"><div class="intro">${tile("qr")}<p>${message}</p></div></div>`;
+    }
+    const receive = tab === "receive";
+    const files = current.files.filter(file => file.kind === (receive ? "out" : "in"));
+    const pending = current.files.filter(wantedDownload);
+    const badge = pending.length ? `<span class="count" aria-label="${pending.length} 个待接收">${pending.length}</span>` : "";
+    return `<header class="phone-toolbar"><div class="phone-toolbar-inner">
+      <div class="tabs" role="group" aria-label="收发文件">
+        ${button("接收" + badge,"tab",{value:"receive",pressed:receive})}
+        ${button("发送","tab",{value:"send",pressed:!receive})}
+      </div>
+      ${!android || nativeDownloads ? button("下载记录","downloads",{type:"quiet",glyph:"folder",iconOnly:true}) : ""}
+    </div></header>
+    <div class="body">
+        <section class="mobile-transfers" aria-label="${receive ? "接收文件" : "发送文件"}">
+          ${receive && android && pending.length > 1 ? `<div class="bulk">${button("全部接收","download-all",{type:"soft"})}</div>` : ""}
+          ${receive ? "" : button("选择文件","select",{type:"primary send-mobile",glyph:"upload"})}
+          ${list(files,receive ? "暂无待接收文件" : "暂无发送记录")}
+        </section>
+        <footer class="phone-status${networkDown ? " reconnecting" : ""}">
+          <span>${networkDown ? "正在重连" : "已连接"}</span><span aria-hidden="true">·</span><span>我的电脑</span>
+        </footer>
+    </div>`;
+  }
+
+  function updateProgress() {
+    for (const file of current.files) {
+      const element = host.querySelector(`[data-file="${file.id}"]`);
+      const meter = element && element.querySelector(".meter");
+      if (!meter) continue;
+      const amount = file.size ? Math.min(1,file.offset / file.size) : 0;
+      const percent = Math.min(99,Math.floor(amount * 100));
+      const paused = networkDown || file.status === "paused";
+      meter.style.setProperty("--fraction", amount);
+      meter.classList.toggle("paused", paused);
+      meter.setAttribute("aria-valuenow", percent);
+      element.querySelector(".progress-text").textContent = `${paused ? "暂停 · " : ""}${percent}%`;
+    }
+  }
+
+  function render() {
+    const next = JSON.stringify([receivedState, terminal, networkDown, current.active, current.linked, current.url,
+      current.addresses, qrOpen, tab, choosingNative, [...downloadClicks.keys()],
+      current.files.map(({offset, ...file}) => file), [...jobByKey.values()].map(job => job.id)]);
+    if (next !== signature) {
+      const focused = document.activeElement;
+      const key = focused && focused.dataset.action;
+      const value = focused && focused.dataset.value;
+      const address = document.getElementById("adapter");
+      const previousAddress = address && address.value;
+      host.innerHTML = mobile ? mobileView() : desktopView();
+      host.setAttribute("aria-busy", "false");
+      if (previousAddress) {
+        const selector = document.getElementById("adapter");
+        if (selector && [...selector.options].some(option => option.value === previousAddress)) selector.value = previousAddress;
+      }
+      if (key && host.querySelector(`[data-action="${key}"][data-value="${value}"]`)) {
+        host.querySelector(`[data-action="${key}"][data-value="${value}"]`).focus({preventScroll:true});
+      }
+      signature = next;
+    }
+    updateProgress();
+  }
+
+  async function poll() {
+    if (polling || terminal) return;
+    polling = true;
+    try {
+      const next = await api("/state");
+      if (!current.linked && next.linked) qrOpen = false;
+      current = next;
+      receivedState = true;
+      networkDown = false;
+      for (const [id, clickedAt] of downloadClicks) {
+        const file = current.files.find(entry => entry.id === id);
+        if (!file || file.status === "done" || (file.status !== "active" && Date.now() - clickedAt > 7000)) downloadClicks.delete(id);
+      }
+    } catch (error) {
+      terminal = [403,404,410].includes(error.status);
+      networkDown = !terminal;
+    } finally {
+      polling = false;
+      render();
+    }
+  }
+
+  async function fingerprint(file) {
+    const samples = [file.slice(0,65536), file.slice(Math.max(0,file.size - 65536))];
+    let hash = 2166136261;
+    for (const sample of samples) {
+      const bytes = typeof sample.arrayBuffer === "function" ? await sample.arrayBuffer() : await new Promise((resolve,reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsArrayBuffer(sample);
+      });
+      for (const byte of new Uint8Array(bytes)) hash = Math.imul(hash ^ byte, 16777619);
+    }
+    return `${browserKey}_${file.lastModified.toString(36)}_${(hash >>> 0).toString(36)}`;
+  }
+
+  async function upload(job) {
+    const {file, key, sessionUrl} = job;
+    let delay = 350;
+    while (!terminal && (mobile || current.active && current.url === sessionUrl)) {
+      try {
+        let stored = await api("/upload","POST",{name:file.name,size:file.size,key});
+        job.id = stored.id;
+        if (stored.status === "done" || stored.kind === "out") return;
+        do {
+          const start = stored.offset;
+          stored = await api("/upload/" + stored.id,"PUT",file.slice(start,Math.min(start + chunkSize,file.size)),
+            {"X-File-Offset":String(start),"Content-Type":"application/octet-stream"});
+          delay = 350;
+        } while (stored.status !== "done" && stored.kind !== "out");
+        return;
+      } catch (error) {
+        if ([400,403,404,410,413,415,507].includes(error.status)) throw error;
+        await wait(delay);
+        delay = Math.min(delay * 2, 4500);
+      }
+    }
+    throw new Error("分享已结束");
+  }
+
+  function startQueuedUploads() {
+    for (const [id, job] of jobByKey) {
+      if (uploadsRunning >= 2) return;
+      if (job.running) continue;
+      job.running = true;
+      uploadsRunning++;
+      void runQueuedUpload(id,job);
+    }
+  }
+
+  async function runQueuedUpload(id,job) {
+    try {
+      await upload(job);
+      try {
+        localStorage.removeItem(job.storageKey);
+      } catch (error) {}
+    } catch (error) {
+      showNotice(error.message);
+    } finally {
+      uploadsRunning--;
+      jobByKey.delete(id);
+      startQueuedUploads();
+      void poll();
+    }
+  }
+
+  async function enqueue(files) {
+    if (!files.length) return;
+    if (mobile) tab = "send";
+    const sessionUrl = current.url;
+    for (const file of files) {
+      const id = `${sessionUrl || prefix}:${file.name}:${file.size}:${await fingerprint(file)}`;
+      if (jobByKey.has(id)) continue;
+      const storageKey = "lan-share-upload:" + id;
+      let key = randomKey();
+      try {
+        key = localStorage.getItem(storageKey) || key;
+        localStorage.setItem(storageKey,key);
+      } catch (error) {}
+      jobByKey.set(id,{file,key,sessionUrl,storageKey});
+    }
+    startQueuedUploads();
+    render();
+  }
+
+  function dialogView(title, body, actions) {
+    dialog.innerHTML = `<h2 id="modal-title">${title}</h2>${body}<menu>${actions}</menu>`;
+    dialog.showModal();
+  }
+  function requestDownload(id) {
+    if (networkDown) return showNotice("等待电脑重新连接");
+    downloadClicks.set(id,Date.now());
+    const link = document.createElement("a");
+    link.href = prefix + "/api/download/" + id;
+    link.download = "";
+    document.body.append(link);
+    link.click();
+    link.remove();
+    render();
+  }
+
+  async function handle(action, value) {
+    switch (action) {
+      case "refresh":
+        return poll();
+      case "start":
+        current = await api("/start","POST",{address:document.getElementById("adapter").value});
+        qrOpen = true;
+        return render();
+      case "qr":
+        qrOpen = !qrOpen;
+        return render();
+      case "address":
+        return dialogView("连接地址",`<p>手机和电脑需在同一局域网。</p><input id="copy-address" aria-label="连接地址" value="${safe(current.url)}" readonly>`,
+          button("关闭","close") + button("复制","copy",{type:"primary",glyph:"copy"}));
+      case "copy": {
+        const field = document.getElementById("copy-address");
+        field.select();
+        try {
+          await navigator.clipboard.writeText(field.value);
+          return showNotice("地址已复制");
+        } catch (error) { return showNotice("地址已选中，可手动复制"); }
+      }
+      case "close":
+        return dialog.close();
+      case "end":
+        if (current.files.some(file => file.status !== "done")) return dialogView("结束分享？",
+          "<p>未完成的传输将停止。</p>",button("取消","close") + button("结束分享","confirm-end",{type:"primary"}));
+        return handle("confirm-end");
+      case "confirm-end":
+        if (dialog.open) dialog.close();
+        current = await api("/end","POST",{});
+        return render();
+      case "choose-options":
+        return dialogView("发送方式","<p>从磁盘直接读取原文件，适合大文件。</p>",
+          button("关闭","close") + button(choosingNative ? "正在选择…" : "从磁盘选择","choose",{type:"primary",disabled:choosingNative}));
+      case "choose": {
+        dialog.close();
+        choosingNative = true;
+        render();
+        try {
+          await api("/pick","POST",{});
+          return await poll();
+        } finally {
+          choosingNative = false;
+          render();
+        }
+      }
+      case "folder":
+        await api("/folder","POST",{});
+        return showNotice("已打开接收目录");
+      case "reveal":
+        await api("/reveal/" + value,"POST",{});
+        return showNotice("已在资源管理器中定位文件");
+      case "downloads": {
+        if (nativeDownloads) {
+          location.href = prefix + "/downloads";
+          return;
+        }
+        return dialogView("下载记录","<p>请在浏览器菜单中打开「下载内容」。</p>",button("关闭","close"));
+      }
+      case "tab":
+        tab = value;
+        return render();
+      case "select":
+        picker.click();
+        return;
+      case "download":
+        return requestDownload(value);
+      case "download-all": {
+        if (networkDown) return showNotice("等待电脑重新连接");
+        const ids = current.files.filter(wantedDownload).map(file => file.id);
+        for (const id of ids) downloadClicks.set(id,Date.now());
+        location.href = prefix + "/batch#" + ids.join(",");
+        return;
+      }
+    }
+  }
+
+  document.addEventListener("click", async event => {
+    const control = event.target.closest("button[data-action]");
+    if (!control || control.disabled) return;
+    control.disabled = true;
+    try {
+      await handle(control.dataset.action,control.dataset.value);
+    } catch (error) {
+      showNotice(error.message);
+    } finally {
+      control.disabled = false;
+    }
+  });
+  picker.addEventListener("change", () => {
+    const files = [...picker.files];
+    picker.value = "";
+    void enqueue(files).catch(error => showNotice(error.message));
+  });
+  host.addEventListener("dragenter", event => {
+    const target = event.target.closest(".drop");
+    if (!target) return;
+    event.preventDefault();
+    dragDepth++;
+    target.dataset.dragging = "";
+  });
+  host.addEventListener("dragover", event => {
+    if (event.target.closest(".drop")) event.preventDefault();
+  });
+  host.addEventListener("dragleave", event => {
+    const target = event.target.closest(".drop");
+    if (!target) return;
+    dragDepth = Math.max(0,dragDepth - 1);
+    if (!dragDepth) target.removeAttribute("data-dragging");
+  });
+  host.addEventListener("drop", event => {
+    const target = event.target.closest(".drop");
+    if (!target) return;
+    event.preventDefault();
+    target.removeAttribute("data-dragging");
+    dragDepth = 0;
+    void enqueue([...event.dataTransfer.files]).catch(error => showNotice(error.message));
+  });
+  void poll();
+  setInterval(() => { void poll(); }, 800);
+})();

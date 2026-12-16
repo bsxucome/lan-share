@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>局域网分享</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/qr.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main id="app" aria-busy="true">
+    <header class="chrome">
+      <h1><img src="/icon.svg" width="32" height="32" alt="">局域网分享</h1>
+    </header>
+    <div class="body"><p class="empty">正在连接…</p></div>
+  </main>
+  <input id="file-picker" type="file" multiple hidden>
+  <output id="notice" aria-live="polite" hidden></output>
+  <dialog id="modal" aria-labelledby="modal-title"></dialog>
+</body>
+</html>

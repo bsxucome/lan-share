@@ -1,0 +1,11 @@
+node_modules/
+/build/
+/android/build/
+/sea-*/
+*.apk
+*.exe
+*.keystore
+*.p12
+*.jks
+.env
+.env.*

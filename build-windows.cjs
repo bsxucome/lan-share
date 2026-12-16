@@ -1,0 +1,40 @@
+const fs = require("node:fs");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
+
+if (process.platform !== "win32" || process.arch !== "x64") {
+  throw new Error("Build on Windows x64 with Node.js 24.");
+}
+
+const result = path.resolve(process.argv[2] || path.join(__dirname, "build", "LanShare-Windows-x64.exe"));
+const stage = fs.mkdtempSync(path.join(__dirname, "sea-"));
+const payload = path.join(stage, "lan-share.blob");
+const picker = path.join(stage, "LanSharePicker.exe");
+const manifest = path.join(stage, "sea.json");
+const engine = require.resolve("postject/dist/cli.js");
+const assetFiles = ["index.html","app.css","app.js","qr.js","icon.svg"];
+const assets = Object.fromEntries(assetFiles.map(file => [file,path.join(__dirname,"web",file)]));
+assets["Node.js-LICENSE.txt"] = path.join(__dirname,"licenses","Node.js-LICENSE.txt");
+assets["LanSharePicker.exe"] = picker;
+
+function run(args, executable = process.execPath) {
+  const operation = spawnSync(executable,args,{stdio:"inherit",windowsHide:true});
+  if (operation.status !== 0) throw operation.error || new Error(`Build command exited with ${operation.status}`);
+}
+
+try {
+  const compiler = path.join(process.env.WINDIR || "C:/Windows","Microsoft.NET/Framework64/v4.0.30319/csc.exe");
+  run(["/nologo","/target:winexe","/codepage:65001","/optimize+","/out:" + picker,
+    "/r:System.Drawing.dll","/r:System.Windows.Forms.dll","/r:System.Web.Extensions.dll",
+    path.join(__dirname,"windows","ChooseFiles.cs")],compiler);
+  fs.writeFileSync(manifest,JSON.stringify({
+    main:path.join(__dirname,"server.cjs"),output:payload,disableExperimentalSEAWarning:true,assets,
+  }));
+  run(["--experimental-sea-config",manifest]);
+  fs.mkdirSync(path.dirname(result),{recursive:true});
+  fs.copyFileSync(process.execPath,result);
+  run([engine,result,"NODE_SEA_BLOB",payload,"--sentinel-fuse","NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2"]);
+  console.log(result);
+} finally {
+  fs.rmSync(stage,{recursive:true,force:true});
+}

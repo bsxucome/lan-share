@@ -7,6 +7,11 @@
   const mobile = Boolean(prefix);
   const android = mobile && navigator.userAgent.includes("LanShareAndroid/");
   const nativeDownloads = android && navigator.userAgent.includes("LanShareNativeDownloads/1");
+  const nativeReconnect = android && navigator.userAgent.includes("LanShareNativeReconnect/1");
+  const nativeOpenFiles = android && navigator.userAgent.includes("LanShareNativeOpenFiles/1");
+  const wifiDirect = android && navigator.userAgent.includes("LanShareWifiDirect/1");
+  const nativeSentFiles = new Map();
+  const localFileToken = /^[0-9a-f]{32}$/;
   const escaped = {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"};
   const safe = text => String(text).replace(/[&<>"']/g, char => escaped[char]);
   const icons = {
@@ -16,14 +21,11 @@
     upload:'<path d="M12 16V4m-4 4 4-4 4 4M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>',
     tray:'<path d="M3 14h5l2 3h4l2-3h5m-18 0 3-7h12l3 7v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/>',
     end:'<path d="M10 17H5V7h5m5 2 3 3-3 3m-6-3h9"/>',
-    more:'<path d="M5 12h.01m7 0h.01m7 0h.01" stroke-width="3" stroke-linecap="round"/>',
     folder:'<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
     file:'<path d="M6 3h7l5 5v13H6zm7 0v6h5m-9 4h6m-6 4h5"/>',
     video:'<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3z"/>',
     image:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m3 17 5-5 4 4 4-6 5 5m-13-6h.01"/>',
     archive:'<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M10 4v6h4V4m-4 11h4"/>',
-    out:'<path d="M6 18 18 6M8 6h10v10"/>',
-    in:'<path d="M18 6 6 18m0-10v10h10"/>',
     check:'<path d="m5 12 4 4L19 6"/>',
     copy:'<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
   };
@@ -57,6 +59,7 @@
   let receivedState = false;
   let networkDown = false;
   let terminal = false;
+  let sessionEnded = false;
   let polling = false;
   let qrOpen = false;
   let choosingNative = false;
@@ -118,7 +121,7 @@
   }
 
   function wantedDownload(file) {
-    return mobile && file.kind === "out" && file.status !== "done" && !downloadClicks.has(file.id);
+    return mobile && !terminal && file.kind === "out" && file.status !== "done" && !downloadClicks.has(file.id);
   }
 
   function fileGlyph(name) {
@@ -130,24 +133,31 @@
 
   function row(file) {
     const desktop = !mobile;
+    const sentToken = nativeSentFiles.get(file.id);
     let action = "";
     if (wantedDownload(file)) {
       action = button(file.status === "paused" ? "继续" : android ? "接收" : "下载", "download",
-        {type:"soft", value:file.id});
+        {type:"soft", value:file.id, disabled:networkDown});
     } else if (desktop && file.status === "ready") {
       action = '<span class="meta">待接收</span>';
     } else if (file.status === "done") {
-      action = desktop && file.kind === "in"
-        ? button("在资源管理器中定位文件","reveal",{glyph:"folder",iconOnly:true,value:file.id})
-        : `<span class="success" role="img" aria-label="已传输">${icon("check")}</span>`;
+      if (desktop && file.kind === "in") {
+        action = button("在资源管理器中定位文件","reveal",{glyph:"folder",iconOnly:true,value:file.id});
+      } else if (nativeOpenFiles && (file.kind === "out" || sentToken)) {
+        action = file.kind === "out" ? button("打开","open-received",{value:file.id})
+          : button("打开","open-sent",{value:sentToken});
+      } else {
+        action = `<span class="success" role="img" aria-label="已传输">${icon("check")}</span>`;
+      }
+    } else if (mobile && terminal) {
+      action = file.status === "ready" ? '<span class="meta">未接收</span>' : '<span class="meta">已中断</span>';
     } else if (file.status === "paused" && file.kind !== "out" && ![...jobByKey.values()].some(job => job.id === file.id)) {
       action = button("重选续传", "select", {value:file.id});
     }
-    const direction = desktop ? `<span role="img" aria-label="${file.kind === "in" ? "接收" : "发送"}">${icon(file.kind === "in" ? "in" : "out")}</span> ` : "";
     return `<li class="record" data-file="${file.id}">
-      ${tile(fileGlyph(file.name))}<div><strong>${safe(file.name)}</strong><span class="size">${direction}${sizeText(file.size)}</span></div>
+      ${tile(fileGlyph(file.name))}<div><strong>${safe(file.name)}</strong><span class="size">${sizeText(file.size)}</span></div>
       ${action}
-      ${showProgress(file) ? `<div class="progress-row">
+      ${(!mobile || !terminal) && showProgress(file) ? `<div class="progress-row">
         <div class="meter" role="progressbar" aria-label="${safe(file.name)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></div>
         <span class="progress-text"></span>
       </div>` : ""}
@@ -156,6 +166,14 @@
 
   function list(files, empty) {
     return files.length ? `<ul class="list">${files.map(row).join("")}</ul>` : `<p class="empty">${tile("tray")}${empty}</p>`;
+  }
+
+  function historyGroup(kind, title, files) {
+    const heading = "history-" + kind;
+    return `<section class="history-group history-${kind}" aria-labelledby="${heading}">
+      <div class="history-band"><h4 id="${heading}">${title}</h4></div>
+      ${list(files,"暂无" + title + "记录")}
+    </section>`;
   }
 
   function qr(value) {
@@ -198,15 +216,15 @@
         </aside>
         <section class="transfer-board" aria-labelledby="transfer-heading">
           <div class="section-head"><h2 id="transfer-heading">文件传输</h2>
-            <div class="board-actions">${button("接收目录","folder",{type:"quiet",glyph:"folder",iconOnly:true})}
-            ${button("更多发送方式","choose-options",{type:"quiet",glyph:"more",iconOnly:true})}</div></div>
+            ${button("接收目录","folder",{type:"quiet",glyph:"folder",iconOnly:true})}</div>
           <div class="drop" aria-label="发送到手机，支持拖入文件">
             ${tile("upload")}
             <strong class="drop-label">拖入文件</strong>
-            ${button("发送文件","select",{type:"primary"})}
+            ${button(choosingNative ? "正在选择…" : "发送文件","choose",{type:"primary",disabled:choosingNative})}
           </div>
           <div class="section-head history-head"><h3>传输记录</h3></div>
-          ${list(files,"暂无传输")}
+          ${historyGroup("receive","接收",files.filter(file => file.kind === "in"))}
+          ${historyGroup("send","发送",files.filter(file => file.kind !== "in"))}
         </section>
       </div>`;
     }
@@ -219,31 +237,37 @@
   }
 
   function mobileView() {
-    if (terminal || !receivedState) {
-      const message = terminal ? "分享已结束，请重新扫码。" : networkDown ? "暂时连不上电脑，正在重试…" : "正在连接…";
-      return `${android && !nativeDownloads ? "" : `<header class="chrome"><div class="chrome-inner">${appTitle}</div></header>`}
-        <div class="body"><div class="intro">${tile("qr")}<p>${message}</p></div></div>`;
-    }
+    const unavailable = terminal || networkDown;
     const receive = tab === "receive";
     const files = current.files.filter(file => file.kind === (receive ? "out" : "in"));
     const pending = current.files.filter(wantedDownload);
     const badge = pending.length ? `<span class="count" aria-label="${pending.length} 个待接收">${pending.length}</span>` : "";
-    return `<header class="phone-toolbar"><div class="phone-toolbar-inner">
+    const downloads = !android || nativeDownloads ? button("下载记录","downloads",{type:"quiet",glyph:"folder",iconOnly:true}) : "";
+    const header = receivedState && (!terminal || current.files.length) ? `<header class="phone-toolbar"><div class="phone-toolbar-inner">
       <div class="tabs" role="group" aria-label="收发文件">
         ${button("接收" + badge,"tab",{value:"receive",pressed:receive})}
         ${button("发送","tab",{value:"send",pressed:!receive})}
       </div>
-      ${!android || nativeDownloads ? button("下载记录","downloads",{type:"quiet",glyph:"folder",iconOnly:true}) : ""}
-    </div></header>
+      ${receive ? downloads : ""}
+    </div></header>` : `<header class="chrome"><div class="chrome-inner">${appTitle}${downloads}</div></header>`;
+    const title = sessionEnded ? "电脑已结束分享" : terminal ? "连接码已失效" : "暂时连不上电脑";
+    const help = terminal ? "请扫描电脑上的新连接码" : nativeReconnect ? "正在重试连接…" : "电脑重新开启分享后，请扫新码";
+    const status = unavailable ? `<section class="session-message" aria-labelledby="session-message-title">
+          <h2 id="session-message-title" tabindex="-1">${title}</h2>
+          ${nativeReconnect ? `${networkDown ? `<p>${help}</p>` : ""}${button("重新连接","reconnect",{type:"primary",glyph:"qr"})}` : `<p>${help}</p>`}
+        </section>` : "";
+    const showTransfers = receivedState && (!terminal || current.files.length > 0);
+    const empty = receive ? unavailable ? "暂无接收记录" : "暂无待接收文件" : "暂无发送记录";
+    return `${header}
     <div class="body">
-        <section class="mobile-transfers" aria-label="${receive ? "接收文件" : "发送文件"}">
-          ${receive && android && pending.length > 1 ? `<div class="bulk">${button("全部接收","download-all",{type:"soft"})}</div>` : ""}
-          ${receive ? "" : button("选择文件","select",{type:"primary send-mobile",glyph:"upload"})}
-          ${list(files,receive ? "暂无待接收文件" : "暂无发送记录")}
-        </section>
-        <footer class="phone-status${networkDown ? " reconnecting" : ""}">
-          <span>${networkDown ? "正在重连" : "已连接"}</span><span aria-hidden="true">·</span><span>我的电脑</span>
-        </footer>
+        ${status}
+        ${!receivedState && !unavailable ? '<p class="empty">正在连接…</p>' : ""}
+        ${showTransfers ? `<section class="mobile-transfers" aria-label="${receive ? "接收文件" : "发送文件"}">
+          ${!unavailable && receive && android && pending.length > 1 ? `<div class="bulk">${button("全部接收","download-all",{type:"soft"})}</div>` : ""}
+          ${unavailable || receive ? "" : button("选择文件","select",{type:"primary send-mobile",glyph:"upload"})}
+          ${list(files,empty)}
+        </section>` : ""}
+        ${receivedState && !unavailable ? `<footer class="phone-status"><span>${wifiDirect ? "Wi-Fi 直连" : "已连接"}</span><span aria-hidden="true">·</span><span>我的电脑</span></footer>` : ""}
     </div>`;
   }
 
@@ -263,8 +287,8 @@
   }
 
   function render() {
-    const next = JSON.stringify([receivedState, terminal, networkDown, current.active, current.linked, current.url,
-      current.addresses, qrOpen, tab, choosingNative, [...downloadClicks.keys()],
+    const next = JSON.stringify([receivedState, terminal, sessionEnded, networkDown, current.active, current.linked, current.url,
+      current.addresses, qrOpen, tab, choosingNative, [...downloadClicks.keys()], [...nativeSentFiles],
       current.files.map(({offset, ...file}) => file), [...jobByKey.values()].map(job => job.id)]);
     if (next !== signature) {
       const focused = document.activeElement;
@@ -295,16 +319,27 @@
       current = next;
       receivedState = true;
       networkDown = false;
+      if (mobile && !next.active) {
+        sessionEnded = terminal = true;
+      }
       for (const [id, clickedAt] of downloadClicks) {
         const file = current.files.find(entry => entry.id === id);
         if (!file || file.status === "done" || (file.status !== "active" && Date.now() - clickedAt > 7000)) downloadClicks.delete(id);
       }
     } catch (error) {
       terminal = [403,404,410].includes(error.status);
+      sessionEnded = mobile && error.status === 410;
       networkDown = !terminal;
     } finally {
       polling = false;
+      if (mobile && terminal) {
+        for (const job of jobByKey.values()) {
+          try { localStorage.removeItem(job.storageKey); } catch (error) {}
+        }
+        jobByKey.clear();
+      }
       render();
+      if (mobile && terminal) document.getElementById("session-message-title").focus();
     }
   }
 
@@ -330,8 +365,10 @@
       try {
         let stored = await api("/upload","POST",{name:file.name,size:file.size,key});
         job.id = stored.id;
+        if (job.localToken) nativeSentFiles.set(stored.id, job.localToken);
         if (stored.status === "done" || stored.kind === "out") return;
         do {
+          if (terminal) throw Object.assign(new Error("分享已结束"), {status:410});
           const start = stored.offset;
           stored = await api("/upload/" + stored.id,"PUT",file.slice(start,Math.min(start + chunkSize,file.size)),
             {"X-File-Offset":String(start),"Content-Type":"application/octet-stream"});
@@ -348,6 +385,7 @@
   }
 
   function startQueuedUploads() {
+    if (terminal) return;
     for (const [id, job] of jobByKey) {
       if (uploadsRunning >= 2) return;
       if (job.running) continue;
@@ -364,7 +402,7 @@
         localStorage.removeItem(job.storageKey);
       } catch (error) {}
     } catch (error) {
-      showNotice(error.message);
+      if (!terminal) showNotice(error.message);
     } finally {
       uploadsRunning--;
       jobByKey.delete(id);
@@ -373,12 +411,13 @@
     }
   }
 
-  async function enqueue(files) {
-    if (!files.length) return;
+  async function enqueue(files, localTokens = []) {
+    if (!files.length || terminal) return;
     if (mobile) tab = "send";
     const sessionUrl = current.url;
-    for (const file of files) {
+    for (const [index, file] of files.entries()) {
       const id = `${sessionUrl || prefix}:${file.name}:${file.size}:${await fingerprint(file)}`;
+      if (terminal) return;
       if (jobByKey.has(id)) continue;
       const storageKey = "lan-share-upload:" + id;
       let key = randomKey();
@@ -386,7 +425,9 @@
         key = localStorage.getItem(storageKey) || key;
         localStorage.setItem(storageKey,key);
       } catch (error) {}
-      jobByKey.set(id,{file,key,sessionUrl,storageKey});
+      const localToken = localTokens[index];
+      jobByKey.set(id,{file,key,sessionUrl,storageKey,
+        localToken:typeof localToken === "string" && localFileToken.test(localToken) ? localToken : ""});
     }
     startQueuedUploads();
     render();
@@ -397,6 +438,7 @@
     dialog.showModal();
   }
   function requestDownload(id) {
+    if (terminal) return;
     if (networkDown) return showNotice("等待电脑重新连接");
     downloadClicks.set(id,Date.now());
     const link = document.createElement("a");
@@ -440,11 +482,8 @@
         if (dialog.open) dialog.close();
         current = await api("/end","POST",{});
         return render();
-      case "choose-options":
-        return dialogView("发送方式","<p>从磁盘直接读取原文件，适合大文件。</p>",
-          button("关闭","close") + button(choosingNative ? "正在选择…" : "从磁盘选择","choose",{type:"primary",disabled:choosingNative}));
       case "choose": {
-        dialog.close();
+        if (choosingNative) return;
         choosingNative = true;
         render();
         try {
@@ -468,15 +507,24 @@
         }
         return dialogView("下载记录","<p>请在浏览器菜单中打开「下载内容」。</p>",button("关闭","close"));
       }
+      case "reconnect":
+        if (nativeReconnect) location.href = prefix + "/reconnect";
+        return;
+      case "open-received":
+      case "open-sent":
+        if (nativeOpenFiles && localFileToken.test(value)) location.href = prefix + "/" + action + "/" + value;
+        return;
       case "tab":
         tab = value;
         return render();
       case "select":
+        if (mobile && (terminal || networkDown)) return;
         picker.click();
         return;
       case "download":
         return requestDownload(value);
       case "download-all": {
+        if (terminal) return;
         if (networkDown) return showNotice("等待电脑重新连接");
         const ids = current.files.filter(wantedDownload).map(file => file.id);
         for (const id of ids) downloadClicks.set(id,Date.now());
@@ -500,8 +548,11 @@
   });
   picker.addEventListener("change", () => {
     const files = [...picker.files];
+    const pickedTokens = window.lanSharePickedFileTokens;
+    delete window.lanSharePickedFileTokens;
     picker.value = "";
-    void enqueue(files).catch(error => showNotice(error.message));
+    const tokens = nativeOpenFiles && Array.isArray(pickedTokens) && pickedTokens.length === files.length ? pickedTokens : [];
+    void enqueue(files, tokens).catch(error => showNotice(error.message));
   });
   host.addEventListener("dragenter", event => {
     const target = event.target.closest(".drop");
@@ -529,4 +580,7 @@
   });
   void poll();
   setInterval(() => { void poll(); }, 800);
+  if (mobile) document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") void poll();
+  });
 })();

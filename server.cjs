@@ -15,6 +15,9 @@ const launchBrowser = !headless && !process.argv.includes("--no-open");
 const inbox = path.join(process.env.LAN_SHARE_INBOX || path.join(os.homedir(), "Downloads"), "局域网分享");
 const chunkSize = 4 * 1024 * 1024;
 const adminKey = randomBytes(32).toString("hex");
+const endedListeners = new Map();
+const endedNoticeDuration = 5 * 60 * 1000;
+const maxEndedListeners = 4;
 let session = null;
 let changingSession = false;
 let choosing = false;
@@ -198,15 +201,34 @@ async function endShare() {
   changingSession = true;
   active.closing = true;
   session = null;
+  active.server.closeAllConnections();
+  active.ended = Promise.allSettled([...active.pending]).then(() => {
+    const finalState = {...state(active, false), active: false, linked: false};
+    active.files.clear();
+    active.uploads.clear();
+    return finalState;
+  });
   try {
-    const closed = new Promise(resolve => active.server.close(resolve));
-    active.server.closeAllConnections();
-    await closed;
-    await Promise.allSettled([...active.pending]);
+    await active.ended;
     await fsp.rm(active.temp, {recursive: true, force: true, maxRetries: 2});
   } finally {
+    retainEndedListener(active.server);
     changingSession = false;
   }
+}
+
+function retireEndedListener(server) {
+  clearTimeout(endedListeners.get(server));
+  endedListeners.delete(server);
+  server.close();
+  server.closeAllConnections();
+}
+
+function retainEndedListener(server) {
+  if (endedListeners.size >= maxEndedListeners) {
+    retireEndedListener(endedListeners.keys().next().value);
+  }
+  endedListeners.set(server, setTimeout(() => retireEndedListener(server), endedNoticeDuration).unref());
 }
 
 async function runWindowsHelper(args, timeout) {
@@ -221,7 +243,7 @@ async function runWindowsHelper(args, timeout) {
 }
 
 async function pickFiles() {
-  if (!sea.isSea()) throw new RequestError(503, "可使用浏览器选取文件");
+  if (!sea.isSea()) throw new RequestError(503, "可将文件拖入发送区");
   try {
     const {stdout} = await runWindowsHelper([],600000);
     const selected = JSON.parse(stdout.trim());
@@ -231,7 +253,7 @@ async function pickFiles() {
     return selected;
   } catch (error) {
     console.error("Windows file picker:", error.stderr?.trim() || error.code || error.message);
-    throw new RequestError(503, "文件窗口未能打开，可使用浏览器选取");
+    throw new RequestError(503, "文件窗口未能打开，可将文件拖入发送区");
   }
 }
 
@@ -486,7 +508,7 @@ async function api(active, admin, route, req, res) {
   throw new RequestError(404, "找不到文件或操作");
 }
 
-function lanRequest(active, req, res) {
+async function lanRequest(active, req, res) {
   const {address, netmask} = active.adapter;
   if (req.headers.host !== active.host || (ipv4(req.socket.remoteAddress) & ipv4(netmask)) !== (ipv4(address) & ipv4(netmask))) {
     throw new RequestError(403, "仅允许当前局域网设备连接");
@@ -494,9 +516,15 @@ function lanRequest(active, req, res) {
   const route = req.url.split("?")[0];
   const prefix = "/s/" + active.key;
   if (route === prefix || route.startsWith(prefix + "/api/")) {
-    active.lastSeen = Date.now();
+    if (!active.closing) active.lastSeen = Date.now();
     if (route === prefix && serveAsset(req, res, "/")) return;
-    return api(active, false, route.slice(prefix.length + 4), req, res);
+    const operation = route.slice(prefix.length + 4);
+    if (active.closing) {
+      if (operation === "/state" && req.method === "GET") return json(res, 200, await active.ended);
+      req.resume();
+      throw new RequestError(410, "分享已结束");
+    }
+    return api(active, false, operation, req, res);
   }
   if (route !== "/" && serveAsset(req, res, route)) return;
   throw new RequestError(404, "分享链接无效");

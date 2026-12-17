@@ -1,6 +1,8 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
+const { NtExecutable, NtExecutableResource, Resource } = require("resedit");
+const { version } = require("./package.json");
 
 if (process.platform !== "win32" || process.arch !== "x64") {
   throw new Error("Build on Windows x64 with Node.js 24.");
@@ -25,6 +27,7 @@ function run(args, executable = process.execPath) {
 try {
   const compiler = path.join(process.env.WINDIR || "C:/Windows","Microsoft.NET/Framework64/v4.0.30319/csc.exe");
   run(["/nologo","/target:winexe","/codepage:65001","/optimize+","/out:" + picker,
+    "/win32manifest:" + path.join(__dirname,"windows","ChooseFiles.manifest"),
     "/r:System.Drawing.dll","/r:System.Windows.Forms.dll","/r:System.Web.Extensions.dll",
     path.join(__dirname,"windows","ChooseFiles.cs")],compiler);
   fs.writeFileSync(manifest,JSON.stringify({
@@ -32,7 +35,22 @@ try {
   }));
   run(["--experimental-sea-config",manifest]);
   fs.mkdirSync(path.dirname(result),{recursive:true});
-  fs.copyFileSync(process.execPath,result);
+  const executable = NtExecutable.from(fs.readFileSync(process.execPath), { ignoreCert: true });
+  const resources = NtExecutableResource.from(executable);
+  for (const info of Resource.VersionInfo.fromEntries(resources.entries)) {
+    info.setFileVersion(version);
+    info.setProductVersion(version);
+    for (const language of info.getAllLanguagesForStringValues()) {
+      info.setStringValues(language, {
+        FileDescription: "局域网分享", ProductName: "局域网分享",
+        FileVersion: version, ProductVersion: version,
+        InternalName: "LanShare", OriginalFilename: "LanShare-Windows-x64.exe",
+      });
+    }
+    info.outputToResourceEntries(resources.entries);
+  }
+  resources.outputResource(executable);
+  fs.writeFileSync(result, Buffer.from(executable.generate()));
   run([engine,result,"NODE_SEA_BLOB",payload,"--sentinel-fuse","NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2"]);
   console.log(result);
 } finally {

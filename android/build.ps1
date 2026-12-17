@@ -21,6 +21,11 @@ $sdkTools = Join-Path $SdkRoot 'build-tools/36.0.0'
 $platform = Join-Path $SdkRoot 'platforms/android-35/android.jar'
 $java = Join-Path $JdkRoot 'bin'
 $output = [IO.Path]::GetFullPath($OutFile)
+$releaseVersion = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../package.json') | ConvertFrom-Json).version
+if ($releaseVersion -notmatch '^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$') {
+    throw 'Expected a three-part release version in package.json, with each component below 1000'
+}
+$versionCode = [int]$Matches[1] * 1000000 + [int]$Matches[2] * 1000 + [int]$Matches[3]
 foreach ($required in @($platform, "$sdkTools/aapt2.exe", "$java/javac.exe")) {
     if (!(Test-Path -LiteralPath $required -PathType Leaf)) { throw "Missing Android/JDK build dependency: $required" }
 }
@@ -42,6 +47,7 @@ if ((Get-FileHash -LiteralPath $ZxingJar -Algorithm SHA256).Hash -ne $hash) { th
 
 Invoke-Checked "$sdkTools/aapt2.exe" @('compile','--dir',"$PSScriptRoot/res",'-o',"$version/resources.zip")
 Invoke-Checked "$sdkTools/aapt2.exe" @('link','-I',$platform,'--manifest',"$PSScriptRoot/AndroidManifest.xml",
+    '--version-name',$releaseVersion,'--version-code',"$versionCode",
     '--java',$generated,'-A',"$PSScriptRoot/assets",'-o',"$version/unsigned.apk","$version/resources.zip")
 $sources = Get-ChildItem -LiteralPath "$PSScriptRoot/src",$generated -Recurse -Filter '*.java' | Select-Object -ExpandProperty FullName
 Invoke-Checked "$java/javac.exe" (@('--release','8','-encoding','UTF-8','-cp',"$platform;$ZxingJar",'-d',$classes) + $sources)

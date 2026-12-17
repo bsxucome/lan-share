@@ -3,32 +3,51 @@ package cn.lanshare.mobile;
 import android.Manifest;
 import android.app.Activity;
 import android.app.DownloadManager;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.AssetFileDescriptor;
+import android.content.res.ColorStateList;
+import android.database.Cursor;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.hardware.Camera;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.SystemClock;
+import android.provider.OpenableColumns;
+import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
+import android.webkit.MimeTypeMap;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
@@ -36,7 +55,7 @@ import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.ImageView;
+import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -48,16 +67,24 @@ import com.google.zxing.PlanarYUVLuminanceSource;
 import com.google.zxing.ReaderException;
 import com.google.zxing.common.HybridBinarizer;
 import com.google.zxing.qrcode.QRCodeReader;
+import org.json.JSONArray;
 import java.io.ByteArrayInputStream;
 import java.io.File;
+import java.io.IOException;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.Proxy;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
@@ -69,34 +96,43 @@ public final class MainActivity extends Activity {
     private static final int INK = Color.rgb(24, 34, 55);
     private static final int PAPER = Color.rgb(237, 242, 250);
     private static final int SOFT = Color.rgb(234, 240, 255);
-    private static final int NAVY = Color.rgb(23, 47, 99);
-    private static final int SKY = Color.rgb(209, 227, 255);
+    private static final int HOME_ACCENT = 0xff294361;
+    private static final int HOME_MUTED = 0xff536275;
+    private static final int HOME_LINE = 0xffe0e5ec;
+    private static final int HOME_PRESS = 0x15294361;
     private static final int CAMERA_REQUEST = 41;
     private static final int FILE_REQUEST = 42;
     private static final int STORAGE_REQUEST = 43;
+    private static final long INITIAL_CONNECTION_TIMEOUT = 12000;
     private static final Pattern LINK = Pattern.compile(
             "^http://((?:[0-9]{1,3}\\.){3}[0-9]{1,3}):([0-9]{1,5})(/s/[0-9a-f]{48})/?$");
     private static final Pattern FILE_ID = Pattern.compile("[0-9a-f]{32}");
+    private static final String BINARY_MIME = "application/octet-stream";
     private static final Pattern UTF8_NAME = Pattern.compile("filename\\*=UTF-8''([^;]+)", Pattern.CASE_INSENSITIVE);
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService connector = Executors.newSingleThreadExecutor();
     private final Set<String> downloadNames = new HashSet<>();
     private final List<String> pendingDownloads = new ArrayList<>();
+    private final Map<String, Uri> pickedSources = new HashMap<>();
+    private final Map<String, WifiRoute> wifiRoutes = new HashMap<>();
     private WebView web;
     private Camera camera;
-    private EditText addressField;
     private ValueCallback<Uri[]> chooser;
     private String connection;
-    private String origin;
+    private String pageConnection;
+    private volatile String pageOrigin;
     private String lastLink = "";
     private long lastScan;
     private boolean scanning;
     private boolean scanBusy;
+    private boolean connectionProblem;
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
         getWindow().setStatusBarColor(Color.WHITE);
-        getWindow().setNavigationBarColor(PAPER);
-        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        int barFlags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+        if (Build.VERSION.SDK_INT >= 26) barFlags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        getWindow().getDecorView().setSystemUiVisibility(barFlags);
         showHome();
     }
 
@@ -144,98 +180,179 @@ public final class MainActivity extends Activity {
     private LinearLayout toolbar(String title, boolean back, boolean files) {
         LinearLayout bar = new LinearLayout(this);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(16), dp(8), dp(16), dp(8));
+        bar.setPadding(dp(16), dp(files ? 2 : 8), dp(16), dp(files ? 2 : 8));
         bar.setBackgroundColor(Color.WHITE);
         if (back) bar.addView(button("返回", false, view -> showHome()));
-        TextView heading = text(title, 17, true);
+        TextView heading = text(title, files ? 16 : 17, true);
         heading.setSingleLine(true);
         heading.setEllipsize(TextUtils.TruncateAt.END);
         if (back) heading.setPadding(dp(10), 0, 0, 0);
-        bar.addView(heading, new LinearLayout.LayoutParams(0, dp(46), 1));
+        bar.addView(heading, new LinearLayout.LayoutParams(0, dp(files ? 48 : 46), 1));
         heading.setGravity(Gravity.CENTER_VERTICAL);
-        if (files) bar.addView(button("下载记录", false, view -> showDownloads()));
+        if (files) {
+            ImageButton downloads = new ImageButton(this);
+            downloads.setImageResource(R.drawable.ic_download_history);
+            downloads.setContentDescription("下载记录");
+            if (Build.VERSION.SDK_INT >= 26) downloads.setTooltipText("下载记录");
+            downloads.setBackground(homeRipple(Color.TRANSPARENT, 8));
+            downloads.setOnClickListener(view -> showDownloads());
+            bar.addView(downloads, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        }
         return bar;
     }
 
+    private RippleDrawable homeRipple(int fill, int radius) {
+        return new RippleDrawable(ColorStateList.valueOf(HOME_PRESS), background(fill, radius),
+                background(Color.WHITE, radius));
+    }
+
+    private void addHomeDivider(LinearLayout layout) {
+        View divider = new View(this);
+        divider.setBackgroundColor(HOME_LINE);
+        layout.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
+    }
+
+    private Button homeRow(String label, int icon, View.OnClickListener action) {
+        Button row = button(label, false, action);
+        row.setTextColor(INK);
+        row.setTextSize(15);
+        row.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        row.setElevation(0);
+        row.setStateListAnimator(null);
+        row.setBackground(homeRipple(Color.TRANSPARENT, 0));
+        row.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        row.setPaddingRelative(dp(2), dp(7), dp(2), dp(7));
+        row.setMinHeight(dp(53));
+        row.setCompoundDrawablesRelativeWithIntrinsicBounds(icon, 0, 0, 0);
+        row.setCompoundDrawablePadding(dp(12));
+        return row;
+    }
+
+    private GradientDrawable homeOutline(int strokeColor) {
+        GradientDrawable drawable = background(Color.WHITE, 8);
+        drawable.setStroke(dp(1), strokeColor);
+        return drawable;
+    }
+
     private void showHome() {
+        connectionProblem = false;
         scanning = false;
         closeCamera();
         closeWeb();
         LinearLayout screen = column();
+        screen.setBackgroundColor(Color.WHITE);
         screen.addView(toolbar("局域网分享", false, true));
+        addHomeDivider(screen);
         LinearLayout form = column();
-        form.setPadding(dp(16), dp(16), dp(16), dp(24));
-        LinearLayout connectCard = column();
-        connectCard.setPadding(dp(20), dp(21), dp(20), dp(22));
-        GradientDrawable connectionBackground = new GradientDrawable(GradientDrawable.Orientation.TR_BL,
-                new int[]{Color.rgb(47, 86, 163), NAVY});
-        connectionBackground.setCornerRadius(dp(22));
-        connectCard.setBackground(connectionBackground);
-        ImageView mark = new ImageView(this);
-        mark.setImageResource(R.drawable.app_icon);
-        connectCard.addView(mark, new LinearLayout.LayoutParams(dp(45), dp(45)));
-        TextView title = text("连接电脑", 26, true);
-        title.setTextColor(Color.WHITE);
+        form.setBackgroundColor(Color.WHITE);
+        form.setPadding(dp(16), dp(27), dp(16), dp(24));
+        TextView title = text("连接电脑", 24, true);
+        title.setIncludeFontPadding(false);
+        if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         LinearLayout.LayoutParams titleSpace = new LinearLayout.LayoutParams(-1, -2);
-        titleSpace.setMargins(0, dp(16), 0, dp(14));
-        connectCard.addView(title, titleSpace);
-        Button scan = button("扫描连接码", false, view -> requestScan());
-        scan.setTextColor(NAVY);
-        scan.setBackground(background(SKY,10));
-        connectCard.addView(scan, new LinearLayout.LayoutParams(-1, dp(47)));
-        form.addView(connectCard, new LinearLayout.LayoutParams(-1,-2));
+        titleSpace.bottomMargin = dp(18);
+        form.addView(title, titleSpace);
+        addHomeDivider(form);
+        form.addView(homeRow("扫描连接码", R.drawable.ic_scan_connection, view -> requestScan()),
+                new LinearLayout.LayoutParams(-1, -2));
+        addHomeDivider(form);
 
-        LinearLayout manual = column();
-        manual.setPadding(dp(13), dp(10), dp(13), dp(13));
-        manual.setBackground(background(Color.WHITE, 15));
-        LinearLayout.LayoutParams manualSpace = new LinearLayout.LayoutParams(-1,-2);
-        manualSpace.setMargins(0,dp(13),0,0);
-        form.addView(manual,manualSpace);
-        LinearLayout fields = column();
-        fields.setBackgroundColor(Color.WHITE);
+        LinearLayout fields = homeAddressForm();
         fields.setVisibility(View.GONE);
-        Button reveal = button("输入连接地址", false, view -> {
+        form.addView(homeRow("输入连接地址", R.drawable.ic_connection_link, view -> {
             boolean open = fields.getVisibility() != View.VISIBLE;
+            if (!open) hideAddressKeyboard();
             fields.setVisibility(open ? View.VISIBLE : View.GONE);
             ((Button) view).setText(open ? "收起连接地址" : "输入连接地址");
-        });
-        reveal.setBackground(background(Color.WHITE, 10));
-        reveal.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        manual.addView(reveal,new LinearLayout.LayoutParams(-1,dp(44)));
-        addressField = new EditText(this);
-        addressField.setTextColor(INK);
-        addressField.setTextSize(16);
-        addressField.setHint("电脑上的连接地址");
-        addressField.setSingleLine(true);
-        addressField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        addressField.setSelectAllOnFocus(true);
-        addressField.setText(lastLink);
-        LinearLayout.LayoutParams fieldSpace = new LinearLayout.LayoutParams(-1, dp(53));
-        fieldSpace.setMargins(0, dp(14), 0, dp(9));
-        fields.addView(addressField, fieldSpace);
-        LinearLayout buttons = new LinearLayout(this);
-        buttons.setGravity(Gravity.END);
-        Button paste = button("粘贴", false, view -> pasteLink());
-        LinearLayout.LayoutParams pasteSpace = new LinearLayout.LayoutParams(-2, dp(44));
-        pasteSpace.setMargins(0, 0, dp(8), 0);
-        buttons.addView(paste, pasteSpace);
-        buttons.addView(button("连接", false, view -> connect(addressField.getText().toString())));
-        fields.addView(buttons, new LinearLayout.LayoutParams(-1, -2));
-        manual.addView(fields,new LinearLayout.LayoutParams(-1,-2));
+        }), new LinearLayout.LayoutParams(-1, -2));
+        addHomeDivider(form);
+        form.addView(fields, new LinearLayout.LayoutParams(-1, -2));
+
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.addView(form, new ScrollView.LayoutParams(-1, -2));
         screen.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         screen.setFocusableInTouchMode(true);
-        screen.requestFocus();
         setContentView(screen);
+        screen.requestFocus();
+        getWindow().setNavigationBarColor(Build.VERSION.SDK_INT >= 26 ? Color.WHITE : INK);
     }
 
-    private void pasteLink() {
+    private LinearLayout homeAddressForm() {
+        LinearLayout fields = column();
+        fields.setBackgroundColor(Color.WHITE);
+        fields.setPadding(0, dp(10), 0, dp(8));
+        EditText addressField = new EditText(this);
+        addressField.setId(View.generateViewId());
+        addressField.setTextColor(INK);
+        addressField.setTextSize(16);
+        addressField.setHintTextColor(HOME_MUTED);
+        addressField.setHint("粘贴连接地址");
+        addressField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        addressField.setSingleLine(true);
+        addressField.setImeOptions(EditorInfo.IME_ACTION_GO);
+        addressField.setSelectAllOnFocus(true);
+        addressField.setText(lastLink);
+        addressField.setPadding(dp(10), dp(8), dp(10), dp(8));
+        addressField.setMinHeight(dp(44));
+        StateListDrawable outline = new StateListDrawable();
+        outline.addState(new int[]{android.R.attr.state_focused}, homeOutline(HOME_ACCENT));
+        outline.addState(new int[]{}, homeOutline(HOME_LINE));
+        addressField.setBackground(outline);
+
+        TextView label = text("电脑上的连接地址", 13, false);
+        label.setTextColor(HOME_MUTED);
+        label.setLabelFor(addressField.getId());
+        fields.addView(label, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams fieldSpace = new LinearLayout.LayoutParams(-1, -2);
+        fieldSpace.setMargins(0, dp(5), 0, dp(8));
+        fields.addView(addressField, fieldSpace);
+
+        LinearLayout buttons = new LinearLayout(this);
+        buttons.setGravity(Gravity.END);
+        Button paste = button("粘贴", false, view -> pasteLink(addressField));
+        paste.setTextColor(HOME_MUTED);
+        paste.setBackground(new RippleDrawable(ColorStateList.valueOf(HOME_PRESS), homeOutline(HOME_LINE), null));
+        LinearLayout.LayoutParams pasteSpace = new LinearLayout.LayoutParams(-2, -2);
+        pasteSpace.setMargins(0, 0, dp(8), 0);
+        buttons.addView(paste, pasteSpace);
+
+        Button submit = button("连接", true, view -> connect(addressField.getText().toString()));
+        StateListDrawable submitBackground = new StateListDrawable();
+        submitBackground.addState(new int[]{-android.R.attr.state_enabled}, background(0xff6a798b, 8));
+        submitBackground.addState(new int[]{}, homeRipple(HOME_ACCENT, 8));
+        submit.setBackground(submitBackground);
+        submit.setEnabled(!lastLink.isEmpty());
+        addressField.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence value, int start, int before, int count) {
+                submit.setEnabled(!value.toString().trim().isEmpty());
+            }
+            @Override public void afterTextChanged(Editable value) {}
+        });
+        addressField.setOnEditorActionListener((view, action, event) -> {
+            if (action != EditorInfo.IME_ACTION_GO) return false;
+            if (submit.isEnabled()) submit.performClick();
+            return true;
+        });
+        buttons.addView(submit, new LinearLayout.LayoutParams(-2, -2));
+        fields.addView(buttons, new LinearLayout.LayoutParams(-1, -2));
+        return fields;
+    }
+
+    private void pasteLink(EditText addressField) {
         ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
         ClipData clip = clipboard.getPrimaryClip();
         if (clip != null && clip.getItemCount() != 0) {
             addressField.setText(clip.getItemAt(0).coerceToText(this));
+        }
+    }
+
+    private void hideAddressKeyboard() {
+        View focused = getCurrentFocus();
+        if (focused instanceof EditText) {
+            ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE))
+                    .hideSoftInputFromWindow(focused.getWindowToken(), 0);
         }
     }
 
@@ -261,23 +378,28 @@ public final class MainActivity extends Activity {
             toast("连接地址无效");
             return;
         }
-        origin = "http://" + link.group(1) + ":" + port;
-        connection = origin + link.group(3);
+        connection = "http://" + link.group(1) + ":" + port + link.group(3);
         lastLink = connection;
+        hideAddressKeyboard();
         scanning = false;
         closeCamera();
         showWeb();
     }
 
     private void showWeb() {
+        connectionProblem = false;
         closeWeb();
+        getWindow().setNavigationBarColor(Build.VERSION.SDK_INT >= 26 ? PAPER : INK);
         LinearLayout screen = column();
         web = new WebView(this);
+        WebView page = web;
+        Runnable timeout = () -> showConnectionProblem(page, false);
         web.setBackgroundColor(PAPER);
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setDomStorageEnabled(true);
         web.getSettings().setAllowFileAccess(false);
-        web.getSettings().setUserAgentString(web.getSettings().getUserAgentString() + " LanShareAndroid/1.3 LanShareNativeDownloads/1");
+        web.getSettings().setUserAgentString(web.getSettings().getUserAgentString() +
+                " LanShareAndroid/" + appVersion() + " LanShareNativeDownloads/1 LanShareNativeReconnect/1 LanShareNativeOpenFiles/1");
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, false);
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
@@ -285,6 +407,24 @@ public final class MainActivity extends Activity {
             }
             @Override public boolean shouldOverrideUrlLoading(WebView view, String url) {
                 return navigate(Uri.parse(url));
+            }
+            @Override public void onPageFinished(WebView view, String url) {
+                if (url.equals(pageConnection)) view.removeCallbacks(timeout);
+            }
+            @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request.isForMainFrame() && request.getUrl().toString().equals(pageConnection)) {
+                    view.removeCallbacks(timeout);
+                    view.post(() -> showConnectionProblem(view, false));
+                }
+            }
+            @Override public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                    WebResourceResponse response) {
+                if (request.isForMainFrame() && request.getUrl().toString().equals(pageConnection)) {
+                    view.removeCallbacks(timeout);
+                    int status = response.getStatusCode();
+                    view.post(() -> showConnectionProblem(view,
+                            status == HttpURLConnection.HTTP_NOT_FOUND || status == HttpURLConnection.HTTP_GONE));
+                }
             }
             @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 Uri url = request.getUrl();
@@ -316,26 +456,174 @@ public final class MainActivity extends Activity {
         });
         screen.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(screen);
-        web.loadUrl(connection);
+        String requested = connection;
+        WifiRoute prior = wifiRoutes.get(requested);
+        connector.execute(() -> {
+            WifiRoute wifi = findWifiRoute(requested, prior);
+            runOnUiThread(() -> {
+                if (web != page) {
+                    if (wifi != null && wifi != prior) wifi.relay.close();
+                    return;
+                }
+                if (wifi != null) {
+                    if (wifi != prior) {
+                        WifiRoute previous = wifiRoutes.put(requested, wifi);
+                        if (previous != null) previous.relay.close();
+                    }
+                    page.getSettings().setUserAgentString(page.getSettings().getUserAgentString()
+                            + " LanShareWifiDirect/1");
+                }
+                pageConnection = wifi == null ? requested : wifi.relay.url();
+                pageOrigin = "http://" + Uri.parse(pageConnection).getEncodedAuthority();
+                page.postDelayed(timeout, INITIAL_CONNECTION_TIMEOUT);
+                page.loadUrl(pageConnection);
+            });
+        });
+    }
+
+    private static final class WifiRoute {
+        final Network network;
+        final WifiShareRelay relay;
+
+        WifiRoute(Network network, WifiShareRelay relay) {
+            this.network = network;
+            this.relay = relay;
+        }
+    }
+
+    private String appVersion() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (PackageManager.NameNotFoundException ignored) {
+            return "0";
+        }
+    }
+
+    private WifiRoute findWifiRoute(String requested, WifiRoute prior) {
+        try {
+            URL endpoint = new URL(requested);
+            byte[] computer = InetAddress.getByName(endpoint.getHost()).getAddress();
+            ConnectivityManager manager = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            Network active = manager.getActiveNetwork();
+            for (Network network : manager.getAllNetworks()) {
+                NetworkCapabilities capabilities = manager.getNetworkCapabilities(network);
+                LinkProperties properties = manager.getLinkProperties(network);
+                if (capabilities == null || !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        || !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                        || properties == null || !onWifiSubnet(computer, properties)) continue;
+                if (network.equals(active)) return null;
+                HttpURLConnection probe = (HttpURLConnection) network.openConnection(endpoint, Proxy.NO_PROXY);
+                try {
+                    probe.setRequestMethod("HEAD");
+                    probe.setInstanceFollowRedirects(false);
+                    probe.setConnectTimeout(2600);
+                    probe.setReadTimeout(2600);
+                    if (probe.getResponseCode() < 200) return null;
+                } finally {
+                    probe.disconnect();
+                }
+                Log.i("LanShare", "Wi-Fi reached the computer");
+                if (prior != null && prior.network.equals(network)) return prior;
+                return new WifiRoute(network, new WifiShareRelay(endpoint, network.getSocketFactory()));
+            }
+        } catch (IOException | RuntimeException failure) {
+            Log.i("LanShare", "Wi-Fi connection unavailable: " + failure.getClass().getSimpleName());
+        }
+        return null;
+    }
+
+    private static boolean onWifiSubnet(byte[] destination, LinkProperties properties) {
+        for (LinkAddress address : properties.getLinkAddresses()) {
+            byte[] local = address.getAddress().getAddress();
+            int bits = address.getPrefixLength();
+            if (local.length != 4 || destination.length != 4 || bits == 0) continue;
+            boolean matches = true;
+            for (int i = 0; i < local.length && bits > 0; i++, bits -= 8) {
+                int mask = 0xff << (8 - Math.min(bits, 8));
+                if (((local[i] ^ destination[i]) & mask) != 0) {
+                    matches = false;
+                    break;
+                }
+            }
+            if (matches) return true;
+        }
+        return false;
+    }
+
+    private void showConnectionProblem(WebView page, boolean expired) {
+        if (web != page) return;
+        closeWeb();
+        connectionProblem = true;
+        getWindow().setNavigationBarColor(Build.VERSION.SDK_INT >= 26 ? Color.WHITE : INK);
+        LinearLayout screen = column();
+        screen.setBackgroundColor(Color.WHITE);
+        screen.addView(toolbar("局域网分享", false, true));
+        addHomeDivider(screen);
+
+        LinearLayout panel = column();
+        panel.setBackgroundColor(Color.WHITE);
+        panel.setPadding(dp(16), dp(27), dp(16), dp(24));
+        TextView title = text(expired ? "连接码已失效" : "暂时连不上电脑", 24, true);
+        if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
+        panel.addView(title, new LinearLayout.LayoutParams(-1, -2));
+        TextView detail = text(expired ? "请扫描电脑上的新连接码。" : "确认电脑正在分享。使用 VPN 时，请允许访问局域网。", 14, false);
+        detail.setTextColor(HOME_MUTED);
+        LinearLayout.LayoutParams detailSpace = new LinearLayout.LayoutParams(-1, -2);
+        detailSpace.topMargin = dp(6);
+        detailSpace.bottomMargin = dp(19);
+        panel.addView(detail, detailSpace);
+
+        Button primary = expired ? button("重新连接", true, view -> returnToPairing())
+                : button("重试", true, view -> showWeb());
+        primary.setBackground(homeRipple(HOME_ACCENT, 9));
+        panel.addView(primary, new LinearLayout.LayoutParams(-1, -2));
+        if (!expired) {
+            Button reconnect = button("重新连接", false, view -> returnToPairing());
+            reconnect.setTextColor(HOME_ACCENT);
+            reconnect.setBackground(homeRipple(Color.TRANSPARENT, 9));
+            reconnect.setStateListAnimator(null);
+            LinearLayout.LayoutParams reconnectSpace = new LinearLayout.LayoutParams(-1, -2);
+            reconnectSpace.topMargin = dp(7);
+            panel.addView(reconnect, reconnectSpace);
+        }
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(panel, new ScrollView.LayoutParams(-1, -2));
+        screen.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        setContentView(screen);
+    }
+
+    private void returnToPairing() {
+        lastLink = "";
+        showHome();
     }
 
     private boolean sameOrigin(Uri target) {
-        return origin != null && origin.equals(target.getScheme() + "://" + target.getEncodedAuthority());
+        String allowed = pageOrigin;
+        return allowed != null && allowed.equals(target.getScheme() + "://" + target.getEncodedAuthority());
     }
 
     private boolean navigate(Uri target) {
         String url = target.toString();
-        if (connection == null) return true;
-        if (connection.equals(url)) return false;
-        if (url.equals(connection + "/downloads")) {
+        String session = pageConnection;
+        if (session == null || web == null) return true;
+        if (session.equals(url)) return false;
+        if (url.equals(session + "/reconnect")) {
+            web.post(this::returnToPairing);
+        } else if (url.equals(session + "/downloads")) {
             showDownloads();
+        } else if (url.startsWith(session + "/open-received/")) {
+            String id = url.substring((session + "/open-received/").length());
+            if (FILE_ID.matcher(id).matches()) openReceived(web, id, session + "/api/download/" + id, connection + "/api/download/" + id);
+        } else if (url.startsWith(session + "/open-sent/")) {
+            String token = url.substring((session + "/open-sent/").length());
+            if (FILE_ID.matcher(token).matches()) openSent(web, pickedSources.get(token));
         } else if (validDownload(url)) {
             queueDownloads(Collections.singletonList(url));
         } else if (sameOrigin(target) && target.getFragment() != null &&
-                url.startsWith(connection + "/batch#")) {
+                url.startsWith(session + "/batch#")) {
             List<String> batch = new ArrayList<>();
             for (String id : target.getFragment().split(",")) {
-                if (FILE_ID.matcher(id).matches()) batch.add(connection + "/api/download/" + id);
+                if (FILE_ID.matcher(id).matches()) batch.add(session + "/api/download/" + id);
             }
             queueDownloads(batch);
         }
@@ -343,8 +631,8 @@ public final class MainActivity extends Activity {
     }
 
     private boolean validDownload(String url) {
-        String prefix = connection + "/api/download/";
-        return connection != null && url.startsWith(prefix) && FILE_ID.matcher(url.substring(prefix.length())).matches();
+        String prefix = pageConnection + "/api/download/";
+        return pageConnection != null && url.startsWith(prefix) && FILE_ID.matcher(url.substring(prefix.length())).matches();
     }
 
     private void queueDownloads(List<String> urls) {
@@ -393,11 +681,15 @@ public final class MainActivity extends Activity {
         String target = uniqueName(name);
         DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
         request.setTitle(target);
-        request.setMimeType("application/octet-stream");
+        request.setMimeType(fileMimeType(null, target));
         request.setAllowedOverRoaming(false);
         request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
         request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "局域网分享/" + target);
-        ((DownloadManager) getSystemService(DOWNLOAD_SERVICE)).enqueue(request);
+        long download = ((DownloadManager) getSystemService(DOWNLOAD_SERVICE)).enqueue(request);
+        if ("127.0.0.1".equals(Uri.parse(url).getHost())) {
+            String id = Uri.parse(url).getLastPathSegment();
+            getSharedPreferences("wifi-downloads", MODE_PRIVATE).edit().putLong(id, download).apply();
+        }
     }
 
     private String uniqueName(String name) {
@@ -418,6 +710,101 @@ public final class MainActivity extends Activity {
         catch (RuntimeException ignored) { toast("在文件管理器中打开「下载 / 局域网分享」"); }
     }
 
+    private void openReceived(WebView page, String fileId, String source, String originalSource) {
+        worker.execute(() -> {
+            DownloadManager downloads = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+            long previous = getSharedPreferences("wifi-downloads", MODE_PRIVATE).getLong(fileId, -1);
+            boolean stillSaving = false;
+            try (Cursor records = downloads.query(new DownloadManager.Query())) {
+                if (records != null) {
+                    int urlColumn = records.getColumnIndexOrThrow(DownloadManager.COLUMN_URI);
+                    int statusColumn = records.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS);
+                    int idColumn = records.getColumnIndexOrThrow(DownloadManager.COLUMN_ID);
+                    int titleColumn = records.getColumnIndexOrThrow(DownloadManager.COLUMN_TITLE);
+                    while (records.moveToNext()) {
+                        String recorded = records.getString(urlColumn);
+                        long id = records.getLong(idColumn);
+                        if (!source.equals(recorded) && !originalSource.equals(recorded) && id != previous) continue;
+                        int status = records.getInt(statusColumn);
+                        if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                            Uri file = downloads.getUriForDownloadedFile(id);
+                            if (file == null) continue;
+                            String type = fileMimeType(downloads.getMimeTypeForDownloadedFile(id),
+                                    records.getString(titleColumn));
+                            openLocalFile(page, file, type);
+                            return;
+                        }
+                        if (status != DownloadManager.STATUS_FAILED) stillSaving = true;
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                fileNotice(page, "暂时无法读取下载记录");
+                return;
+            }
+            fileNotice(page, stillSaving ? "文件还在保存，请稍后再打开" : "下载记录中没有找到这份文件");
+        });
+    }
+
+    private void openSent(WebView page, Uri file) {
+        if (file == null) {
+            fileNotice(page, "找不到发送时选中的文件");
+            return;
+        }
+        worker.execute(() -> {
+            String type;
+            String name = null;
+            try {
+                type = getContentResolver().getType(file);
+                if (TextUtils.isEmpty(type) || BINARY_MIME.equals(type)) {
+                    try (Cursor info = getContentResolver().query(file,
+                            new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                        if (info != null && info.moveToFirst()) name = info.getString(0);
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                fileNotice(page, "文件已移动、删除或无法读取");
+                return;
+            }
+            openLocalFile(page, file, fileMimeType(type, name));
+        });
+    }
+
+    private String fileMimeType(String knownType, String name) {
+        if (!TextUtils.isEmpty(knownType) && !BINARY_MIME.equals(knownType)) return knownType;
+        int dot = name == null ? -1 : name.lastIndexOf('.');
+        if (dot < 0) return BINARY_MIME;
+        String extension = name.substring(dot + 1).toLowerCase(Locale.ROOT);
+        String type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
+        return type == null ? BINARY_MIME : type;
+    }
+
+    private void openLocalFile(WebView page, Uri file, String type) {
+        try (AssetFileDescriptor readable = getContentResolver().openAssetFileDescriptor(file, "r")) {
+            if (readable == null) throw new IOException("File unavailable");
+        } catch (IOException | RuntimeException ignored) {
+            fileNotice(page, "文件已移动、删除或无法读取");
+            return;
+        }
+        runOnUiThread(() -> {
+            if (web != page) return;
+            Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(file, type)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            try {
+                startActivity(view);
+            } catch (ActivityNotFoundException ignored) {
+                toast("手机上没有可打开此类文件的应用");
+            } catch (RuntimeException ignored) {
+                toast("暂时无法打开这份文件");
+            }
+        });
+    }
+
+    private void fileNotice(WebView page, String message) {
+        runOnUiThread(() -> {
+            if (web == page) toast(message);
+        });
+    }
+
     private void requestScan() {
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) showScanner();
         else requestPermissions(new String[]{Manifest.permission.CAMERA}, CAMERA_REQUEST);
@@ -425,6 +812,7 @@ public final class MainActivity extends Activity {
 
     private void showScanner() {
         scanning = true;
+        getWindow().setNavigationBarColor(Build.VERSION.SDK_INT >= 26 ? PAPER : INK);
         LinearLayout screen = column();
         screen.addView(toolbar("扫描连接码", true, false));
         FrameLayout preview = new FrameLayout(this);
@@ -507,6 +895,13 @@ public final class MainActivity extends Activity {
     }
 
     private void closeWeb() {
+        pageConnection = null;
+        pageOrigin = null;
+        pickedSources.clear();
+        if (chooser != null) {
+            chooser.onReceiveValue(null);
+            chooser = null;
+        }
         if (web == null) return;
         web.stopLoading();
         ViewGroup parent = (ViewGroup) web.getParent();
@@ -541,8 +936,27 @@ public final class MainActivity extends Activity {
                 for (int i = 0; i < data.getClipData().getItemCount(); i++) files.add(data.getClipData().getItemAt(i).getUri());
             } else if (data.getData() != null) files.add(data.getData());
         }
-        chooser.onReceiveValue(files.isEmpty() ? null : files.toArray(new Uri[0]));
+        ValueCallback<Uri[]> resultCallback = chooser;
         chooser = null;
+        files.removeAll(Collections.singleton(null));
+        WebView page = web;
+        if (page == null || files.isEmpty()) {
+            resultCallback.onReceiveValue(null);
+            return;
+        }
+        JSONArray tokens = new JSONArray();
+        for (Uri file : files) {
+            if (!"content".equals(file.getScheme())) {
+                tokens.put("");
+                continue;
+            }
+            String token = UUID.randomUUID().toString().replace("-", "");
+            pickedSources.put(token, file);
+            tokens.put(token);
+        }
+        // Pass only opaque tokens, in the same order as the WebView's chosen files.
+        page.evaluateJavascript("window.lanSharePickedFileTokens = " + tokens, ignored ->
+                resultCallback.onReceiveValue(web == page ? files.toArray(new Uri[0]) : null));
     }
 
     @Override protected void onPause() {
@@ -554,13 +968,14 @@ public final class MainActivity extends Activity {
         if (scanning && camera == null) showScanner();
     }
     @Override public void onBackPressed() {
-        if (web != null || scanning) showHome();
+        if (web != null || scanning || connectionProblem) showHome();
         else super.onBackPressed();
     }
     @Override protected void onDestroy() {
         closeCamera();
-        if (chooser != null) chooser.onReceiveValue(null);
         closeWeb();
+        connector.shutdownNow();
+        for (WifiRoute wifi : wifiRoutes.values()) wifi.relay.close();
         worker.shutdownNow();
         super.onDestroy();
     }

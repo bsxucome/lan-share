@@ -1,0 +1,432 @@
+package cn.lanshare.mobile;
+
+import android.content.ContentResolver;
+import android.content.Context;
+import android.net.Uri;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+
+final class PhoneShareServer implements AutoCloseable {
+    private static final int CHUNK = 4 * 1024 * 1024;
+    private static final String[] ASSETS = {"index.html", "app.js", "app.css", "qr.js", "icon.svg"};
+    private static final String[] TYPES = {"text/html", "text/javascript", "text/css", "text/javascript", "image/svg+xml"};
+    private final Context app;
+    private final ContentResolver resolver;
+    private final InetAddress address;
+    private final int prefixLength;
+    private final ServerSocket listener;
+    private final String host;
+    private final String prefix = "/s/" + randomId() + randomId().substring(0, 16);
+    private final Map<String, Entry> files = new LinkedHashMap<>();
+    private final Map<String, Entry> uploads = new LinkedHashMap<>();
+    private final Set<Socket> sockets = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final ThreadPoolExecutor clients = new ThreadPoolExecutor(0, 12, 30, TimeUnit.SECONDS,
+            new SynchronousQueue<>());
+    private volatile boolean active = true;
+    private volatile long lastSeen;
+    private volatile String peer = "对方设备";
+
+    static final class Entry {
+        final String id = randomId();
+        final String name;
+        final long size;
+        final boolean outgoing;
+        final File stage;
+        volatile Uri file;
+        volatile long offset;
+        volatile String status;
+
+        Entry(String name, long size, boolean outgoing, Uri file, File stage) {
+            this.name = name;
+            this.size = size;
+            this.outgoing = outgoing;
+            this.file = file;
+            this.stage = stage;
+            status = outgoing ? "ready" : "paused";
+        }
+    }
+
+    PhoneShareServer(Context context, InetAddress address, int prefixLength) throws IOException {
+        app = context.getApplicationContext();
+        resolver = app.getContentResolver();
+        this.address = address;
+        this.prefixLength = prefixLength;
+        listener = new ServerSocket();
+        listener.bind(new InetSocketAddress(0), 16);
+        host = address.getHostAddress() + ":" + listener.getLocalPort();
+        Thread thread = new Thread(this::accept, "LanShare-Host");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    String url() { return "http://" + host + prefix; }
+    boolean linked() { return active && lastSeen != 0 && System.currentTimeMillis() - lastSeen < 11000; }
+    String peer() { return peer; }
+
+    synchronized List<Entry> entries() {
+        List<Entry> records = new ArrayList<>(files.values());
+        Collections.reverse(records);
+        return records;
+    }
+
+    synchronized void offer(Uri source, String name, long size) throws IOException {
+        if (!active) throw new IOException("分享已结束");
+        Entry file = new Entry(name, size, true, source, null);
+        files.put(file.id, file);
+    }
+
+    private void accept() {
+        while (!listener.isClosed()) {
+            try {
+                Socket socket = listener.accept();
+                sockets.add(socket);
+                try { clients.execute(() -> serve(socket)); }
+                catch (RejectedExecutionException stopped) { closeSocket(socket); sockets.remove(socket); }
+            } catch (IOException stopped) { return; }
+        }
+    }
+
+    private void serve(Socket socket) {
+        try (Socket client = socket) {
+            client.setSoTimeout(20000);
+            if (!client.getInetAddress().isLoopbackAddress()
+                    && (!client.getLocalAddress().equals(address)
+                    || !sameSubnet(client.getInetAddress().getAddress(), address.getAddress(), prefixLength))) return;
+            InputStream input = new BufferedInputStream(client.getInputStream());
+            OutputStream output = new BufferedOutputStream(client.getOutputStream());
+            String line = WifiShareRelay.readLine(input, 16384);
+            if (line == null) return;
+            String[] request = line.split(" ", -1);
+            if (request.length != 3 || !("HTTP/1.1".equals(request[2]) || "HTTP/1.0".equals(request[2]))) return;
+            Map<String, String> headers = WifiShareRelay.readHeaders(input, 16384 - line.length() - 2);
+            if (!host.equals(headers.get("host")) || headers.containsKey("transfer-encoding")) {
+                respond(output, 403, "仅允许局域网设备访问");
+                return;
+            }
+            String method = request[0];
+            String route = request[1].split("\\?", 2)[0];
+            int asset = asset(route);
+            if (asset >= 0 && ("GET".equals(method) || "HEAD".equals(method))) {
+                try (InputStream body = app.getAssets().open("lan-web-" + ASSETS[asset])) {
+                    ByteArrayOutputStream content = new ByteArrayOutputStream();
+                    copy(body, content);
+                    write(output, 200, TYPES[asset] + "; charset=utf-8", Collections.emptyMap(),
+                            content.toByteArray(), "HEAD".equals(method));
+                }
+                return;
+            }
+            if (!route.startsWith(prefix + "/api/")) {
+                respond(output, 404, "连接码已失效");
+                return;
+            }
+            String operation = route.substring((prefix + "/api").length());
+            if ("/state".equals(operation) && "GET".equals(method)) {
+                if (active) {
+                    lastSeen = System.currentTimeMillis();
+                    String ua = headers.get("user-agent");
+                    if (ua != null) peer = ua.contains("Android") || ua.contains("iPhone") ? "另一台手机" : "对方设备";
+                }
+                sendJson(output, 200, state());
+                return;
+            }
+            if (!active) {
+                respond(output, 410, "分享已结束");
+                return;
+            }
+            try {
+                if ("/upload".equals(operation) && "POST".equals(method)) {
+                    int count = bodySize(headers, 65536);
+                    ByteArrayOutputStream body = new ByteArrayOutputStream(count);
+                    copy(input, body, count);
+                    sendJson(output, 200, view(reserve(new JSONObject(body.toString("UTF-8")))));
+                    return;
+                }
+                String[] path = operation.split("/");
+                Entry entry;
+                synchronized (this) { entry = path.length == 3 ? files.get(path[2]) : null; }
+                if (entry != null && !entry.outgoing && "upload".equals(path[1]) && "PUT".equals(method)) {
+                    acceptChunk(entry, input, output, headers);
+                    return;
+                }
+                if (entry != null && entry.outgoing && "download".equals(path[1])
+                        && ("GET".equals(method) || "HEAD".equals(method))) {
+                    download(entry, method, headers, output);
+                    return;
+                }
+                respond(output, 404, "找不到文件");
+            } catch (BadRequest error) {
+                respond(output, error.status, error.getMessage());
+            } catch (JSONException error) {
+                respond(output, 400, "文件信息无效");
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Client cancellation closes only this request.
+        } catch (JSONException ignored) {
+        } finally {
+            sockets.remove(socket);
+        }
+    }
+
+    private synchronized Entry reserve(JSONObject meta) throws IOException, JSONException, BadRequest {
+        if (!active) throw new BadRequest(410, "分享已结束");
+        String key = meta.getString("key");
+        long size = meta.getLong("size");
+        if (size < 0 || !key.matches("[A-Za-z0-9_-]{12,100}")) throw new BadRequest(400, "文件信息无效");
+        String name = PhoneShareStorage.safeName(meta.getString("name"));
+        String identity = key + ":" + size + ":" + name;
+        Entry entry = uploads.get(identity);
+        if (entry != null) return entry;
+        entry = new Entry(name, size, false, null, File.createTempFile("sharing-", ".part", app.getCacheDir()));
+        uploads.put(identity, entry);
+        files.put(entry.id, entry);
+        return entry;
+    }
+
+    private void acceptChunk(Entry entry, InputStream input, OutputStream output,
+            Map<String, String> headers) throws IOException, JSONException, BadRequest {
+        int length = bodySize(headers, CHUNK);
+        byte[] chunk = new byte[length];
+        int at = 0;
+        while (at < length) {
+            int n = input.read(chunk, at, length - at);
+            if (n < 0) throw new EOFException();
+            at += n;
+        }
+        synchronized (entry) {
+            if (!active) throw new BadRequest(410, "分享已结束");
+            if ("done".equals(entry.status)) { sendJson(output, 200, view(entry)); return; }
+            if (number(headers.get("x-file-offset")) != entry.offset) {
+                sendJson(output, 409, new JSONObject().put("offset", entry.offset).put("error", "传输位置已更新"));
+                return;
+            }
+            long remaining = entry.size - entry.offset;
+            if (length > remaining || (length == 0 && remaining != 0)) {
+                throw new BadRequest(400, "文件块大小无效");
+            }
+            try {
+                try (RandomAccessFile out = new RandomAccessFile(entry.stage, "rw")) {
+                    out.seek(entry.offset);
+                    out.write(chunk);
+                }
+                long next = entry.offset + length;
+                if (next == entry.size) {
+                    entry.file = PhoneShareStorage.publish(app, entry.stage, entry.name);
+                    entry.stage.delete();
+                    entry.status = "done";
+                } else {
+                    entry.status = "active";
+                }
+                entry.offset = next;
+            } catch (IOException | RuntimeException failure) {
+                entry.status = "paused";
+                throw new BadRequest(507, "手机无法保存文件，请检查可用空间");
+            }
+            sendJson(output, 200, view(entry));
+        }
+    }
+
+    private void download(Entry entry, String method, Map<String, String> request,
+            OutputStream output) throws IOException, BadRequest {
+        String etag = "\"" + entry.id + "\"";
+        String range = request.get("if-range") == null || etag.equals(request.get("if-range"))
+                ? request.get("range") : null;
+        long start = 0, end = entry.size - 1;
+        Map<String, String> headers = new LinkedHashMap<>();
+        if (range != null) {
+            java.util.regex.Matcher parsed = java.util.regex.Pattern.compile("bytes=([0-9]*)-([0-9]*)").matcher(range);
+            boolean valid = parsed.matches() && entry.size > 0;
+            if (valid) {
+                if (parsed.group(1).isEmpty()) {
+                    long suffix = number(parsed.group(2));
+                    valid = suffix > 0;
+                    start = Math.max(0, entry.size - Math.max(0, suffix));
+                } else {
+                    start = number(parsed.group(1));
+                    if (!parsed.group(2).isEmpty()) end = Math.min(end, number(parsed.group(2)));
+                    valid = start >= 0 && start <= end;
+                }
+            }
+            if (!valid) {
+                headers.put("Content-Range", "bytes */" + entry.size);
+                write(output, 416, "application/octet-stream", headers, new byte[0], true);
+                return;
+            }
+            headers.put("Content-Range", "bytes " + start + "-" + end + "/" + entry.size);
+        }
+        long length = end - start + 1;
+        headers.put("Accept-Ranges", "bytes");
+        headers.put("ETag", etag);
+        headers.put("Content-Disposition", "attachment; filename=\"file\"; filename*=UTF-8''"
+                + URLEncoder.encode(entry.name, "UTF-8").replace("+", "%20"));
+        try (InputStream source = resolver.openInputStream(entry.file)) {
+            if (source == null) throw new BadRequest(404, "源文件已不可用");
+            if ("HEAD".equals(method)) {
+                head(output, range == null ? 200 : 206, "application/octet-stream", headers, length);
+                return;
+            }
+            for (long skipped = 0; skipped < start; ) {
+                long count = source.skip(start - skipped);
+                if (count == 0) { if (source.read() < 0) throw new BadRequest(404, "源文件已改变"); count = 1; }
+                skipped += count;
+            }
+            head(output, range == null ? 200 : 206, "application/octet-stream", headers, length);
+            boolean completed = false;
+            if (!"done".equals(entry.status)) entry.status = "active";
+            try {
+                byte[] buffer = new byte[65536];
+                for (long sent = 0; sent < length; ) {
+                    int got = source.read(buffer, 0, (int) Math.min(buffer.length, length - sent));
+                    if (got < 0) throw new EOFException();
+                    output.write(buffer, 0, got);
+                    sent += got;
+                    entry.offset = Math.max(entry.offset, start + sent);
+                }
+                output.flush();
+                completed = end == entry.size - 1;
+            } finally {
+                if (completed) entry.status = "done";
+                else if (!"done".equals(entry.status)) entry.status = "paused";
+            }
+        } catch (java.io.FileNotFoundException missing) {
+            throw new BadRequest(404, "源文件已不可用");
+        }
+    }
+
+    private JSONObject state() throws JSONException {
+        JSONArray rows = new JSONArray();
+        for (Entry file : entries()) rows.put(view(file));
+        return new JSONObject().put("active", active).put("linked", linked()).put("peer", "另一台手机").put("files", rows);
+    }
+
+    private JSONObject view(Entry file) throws JSONException {
+        return new JSONObject().put("id", file.id).put("name", file.name).put("size", file.size)
+                .put("kind", file.outgoing ? "out" : "in").put("offset", file.offset).put("status", file.status);
+    }
+
+    private int asset(String route) {
+        if (prefix.equals(route)) return 0;
+        for (int i = 1; i < ASSETS.length; i++) if (route.equals("/" + ASSETS[i])) return i;
+        return -1;
+    }
+
+    private static void respond(OutputStream out, int status, String message) throws IOException, JSONException {
+        sendJson(out, status, new JSONObject().put("error", message));
+    }
+
+    private static void sendJson(OutputStream out, int status, JSONObject data) throws IOException {
+        write(out, status, "application/json; charset=utf-8", Collections.emptyMap(),
+                data.toString().getBytes(StandardCharsets.UTF_8), false);
+    }
+
+    private static void write(OutputStream out, int status, String type, Map<String, String> headers,
+            byte[] content, boolean headOnly) throws IOException {
+        head(out, status, type, headers, content.length);
+        if (!headOnly) out.write(content);
+        out.flush();
+    }
+
+    private static void head(OutputStream out, int status, String type, Map<String, String> headers,
+            long length) throws IOException {
+        StringBuilder response = new StringBuilder("HTTP/1.1 ").append(status).append(" Response\r\n")
+                .append("Content-Type: ").append(type).append("\r\nContent-Length: ").append(length)
+                .append("\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n")
+                .append("X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n")
+                .append("Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n");
+        for (Map.Entry<String,String> e : headers.entrySet()) response.append(e.getKey()).append(": ").append(e.getValue()).append("\r\n");
+        out.write(response.append("\r\n").toString().getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+    }
+
+    private static int bodySize(Map<String, String> headers, int max) throws BadRequest {
+        long count = number(headers.get("content-length"));
+        if (count < 0 || count > max) throw new BadRequest(413, "文件块大小无效");
+        return (int) count;
+    }
+
+    private static long number(String value) {
+        try { return Long.parseLong(value); } catch (NumberFormatException invalid) { return -1; }
+    }
+
+    static long copy(InputStream in, OutputStream out) throws IOException {
+        byte[] bytes = new byte[65536];
+        long count = 0;
+        for (int got; (got = in.read(bytes)) != -1; ) { out.write(bytes, 0, got); count += got; }
+        return count;
+    }
+
+    private static void copy(InputStream in, OutputStream out, int length) throws IOException {
+        byte[] bytes = new byte[16384];
+        for (int remaining = length; remaining > 0; ) {
+            int got = in.read(bytes, 0, Math.min(bytes.length, remaining));
+            if (got < 0) throw new EOFException();
+            out.write(bytes, 0, got);
+            remaining -= got;
+        }
+    }
+
+    private static boolean sameSubnet(byte[] left, byte[] right, int bits) {
+        if (left.length != 4 || right.length != 4 || bits <= 0 || bits > 32) return false;
+        for (int i = 0; bits > 0; i++, bits -= 8) {
+            int mask = (0xff << (8 - Math.min(8, bits))) & 0xff;
+            if (((left[i] ^ right[i]) & mask) != 0) return false;
+        }
+        return true;
+    }
+
+    private static String randomId() { return UUID.randomUUID().toString().replace("-", ""); }
+    private static void closeSocket(Socket socket) { try { socket.close(); } catch (IOException ignored) {} }
+
+    void stopAcceptingTransfers() {
+        active = false;
+        for (Socket socket : sockets) closeSocket(socket);
+    }
+
+    void end() {
+        stopAcceptingTransfers();
+        for (Entry entry : entries()) {
+            if (entry.stage != null) synchronized (entry) {
+                if (!"done".equals(entry.status)) entry.stage.delete();
+            }
+        }
+    }
+
+    @Override public void close() {
+        end();
+        try { listener.close(); } catch (IOException ignored) {}
+        clients.shutdown();
+    }
+
+    private static final class BadRequest extends Exception {
+        final int status;
+        BadRequest(int status, String message) { super(message); this.status = status; }
+    }
+}

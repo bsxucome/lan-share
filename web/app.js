@@ -250,8 +250,9 @@
       </div>
       ${receive ? downloads : ""}
     </div></header>` : `<header class="chrome"><div class="chrome-inner">${appTitle}${downloads}</div></header>`;
-    const title = sessionEnded ? "电脑已结束分享" : terminal ? "连接码已失效" : "暂时连不上电脑";
-    const help = terminal ? "请扫描电脑上的新连接码" : nativeReconnect ? "正在重试连接…" : "电脑重新开启分享后，请扫新码";
+    const device = current.peer ? "对方设备" : "电脑";
+    const title = sessionEnded ? device + "已结束分享" : terminal ? "连接码已失效" : "暂时连不上" + device;
+    const help = terminal ? "请扫描" + device + "上的新连接码" : nativeReconnect ? "正在重试连接…" : device + "重新开启分享后，请扫新码";
     const status = unavailable ? `<section class="session-message" aria-labelledby="session-message-title">
           <h2 id="session-message-title" tabindex="-1">${title}</h2>
           ${nativeReconnect ? `${networkDown ? `<p>${help}</p>` : ""}${button("重新连接","reconnect",{type:"primary",glyph:"qr"})}` : `<p>${help}</p>`}
@@ -267,7 +268,7 @@
           ${unavailable || receive ? "" : button("选择文件","select",{type:"primary send-mobile",glyph:"upload"})}
           ${list(files,empty)}
         </section>` : ""}
-        ${receivedState && !unavailable ? `<footer class="phone-status"><span>${wifiDirect ? "Wi-Fi 直连" : "已连接"}</span><span aria-hidden="true">·</span><span>我的电脑</span></footer>` : ""}
+        ${receivedState && !unavailable ? `<footer class="phone-status"><span>${wifiDirect ? "Wi-Fi 直连" : "已连接"}</span><span aria-hidden="true">·</span><span>${safe(current.peer || "我的电脑")}</span></footer>` : ""}
     </div>`;
   }
 
@@ -287,7 +288,7 @@
   }
 
   function render() {
-    const next = JSON.stringify([receivedState, terminal, sessionEnded, networkDown, current.active, current.linked, current.url,
+    const next = JSON.stringify([receivedState, terminal, sessionEnded, networkDown, current.active, current.linked, current.url, current.peer,
       current.addresses, qrOpen, tab, choosingNative, [...downloadClicks.keys()], [...nativeSentFiles],
       current.files.map(({offset, ...file}) => file), [...jobByKey.values()].map(job => job.id)]);
     if (next !== signature) {

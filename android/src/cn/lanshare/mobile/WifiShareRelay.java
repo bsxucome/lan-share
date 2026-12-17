@@ -138,7 +138,7 @@ final class WifiShareRelay implements AutoCloseable {
         }
     }
 
-    private static Map<String, String> readHeaders(InputStream input, int remaining) throws IOException {
+    static Map<String, String> readHeaders(InputStream input, int remaining) throws IOException {
         Map<String, String> headers = new LinkedHashMap<>();
         for (;;) {
             String line = readLine(input, remaining);
@@ -153,7 +153,7 @@ final class WifiShareRelay implements AutoCloseable {
         }
     }
 
-    private static String readLine(InputStream input, int max) throws IOException {
+    static String readLine(InputStream input, int max) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         for (int ch; (ch = input.read()) != -1; ) {
             if (ch == '\r') {

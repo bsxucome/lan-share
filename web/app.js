@@ -21,6 +21,10 @@
     phone:'<rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 17h2"/>',
     monitor:'<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/>',
     chevron:'<path d="m9 6 6 6-6 6"/>',
+    down:'<path d="m6 9 6 6 6-6"/>',
+    wifi:'<path d="M3 8a15 15 0 0 1 18 0M6 12a10 10 0 0 1 12 0m-9 4a5 5 0 0 1 6 0m-3 4h.01"/>',
+    send:'<path d="M4 12 20 4l-5 16-4-7-7-1zm7 1 9-9"/>',
+    x:'<path d="m6 6 12 12M18 6 6 18"/>',
     upload:'<path d="M12 16V4m-4 4 4-4 4 4M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>',
     tray:'<path d="M3 14h5l2 3h4l2-3h5m-18 0 3-7h12l3 7v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/>',
     end:'<path d="M10 17H5V7h5m5 2 3 3-3 3m-6-3h9"/>',
@@ -73,6 +77,7 @@
   let tab = "receive";
   let signature = "";
   let noticeTime;
+  let messageFeedbackTime;
   let dragDepth = 0;
   let availableUpdate = null;
   let checkingUpdate = false;
@@ -256,11 +261,12 @@
       else groups.push({sender,name,ip:message.ip,own:message.own,messages:[message]});
     }
     return groups.map(group => {
-      const mark = group.name === "我的电脑" ? "PC" : group.name === "分享手机" || /^设备 \d+$/.test(group.name)
-        ? String(group.sender).padStart(2,"0") : Array.from(group.name)[0]?.toUpperCase() || "?";
+      const avatarName = mobile && group.own ? messageNickname || `设备 ${String(group.sender).padStart(2,"0")}` : group.name;
+      const mark = avatarName === "我的电脑" ? "PC" : avatarName === "分享手机" || /^设备 \d+$/.test(avatarName)
+        ? String(group.sender).padStart(2,"0") : Array.from(avatarName)[0]?.toUpperCase() || "?";
       const color = group.sender === 0 ? 0 : (group.sender - 1) % 7 + 1;
       return `<div class="message-row${group.own ? " own" : ""}" data-sender="${group.sender}">
-        <span class="message-avatar" data-color="${color}" aria-hidden="true">${safe(mark)}</span>
+        ${mobile && group.own ? `<button type="button" class="message-avatar" data-action="nickname" data-value="" data-color="${color}" aria-label="修改我的昵称">${safe(mark)}</button>` : `<span class="message-avatar" data-color="${color}" aria-hidden="true">${safe(mark)}</span>`}
         <div class="message-content"><div class="message-sender"><strong>${safe(group.own ? "我" : group.name)}</strong><span class="message-ip">${safe(group.ip)}</span></div>
         ${group.messages.map(message => `<div class="message-bubble-row"><div class="message-bubble" data-message-id="${safe(message.id)}">${safe(message.text)}</div>
         ${button("复制消息","copy-message",{type:"quiet",glyph:"copy",iconOnly:true,value:safe(message.id)})}</div>`).join("")}</div></div>`;
@@ -272,7 +278,7 @@
     const disabled = !current.active || networkDown || terminal;
     return `<div class="message-panel"><div class="message-list" role="log" aria-label="文本消息">${rows || '<p class="message-empty">暂无消息</p>'}</div>
       <div class="message-composer"><textarea id="message-text" aria-label="文本消息" placeholder="输入或粘贴文本" maxlength="4000"${disabled ? " disabled" : ""}>${safe(messageDraft)}</textarea>
-      ${button("发送","message-send",{type:"primary",disabled:disabled || messageSending || !messageDraft.trim()})}</div><div class="message-feedback" role="status"></div></div>`;
+      ${mobile ? button("发送消息","message-send",{type:"primary send-message",glyph:"send",iconOnly:true,disabled:disabled || messageSending || !messageDraft.trim()}) : button("发送","message-send",{type:"primary",disabled:disabled || messageSending || !messageDraft.trim()})}</div><div class="message-feedback" role="status"></div></div>`;
   }
 
   function syncMessageSession(state) {
@@ -300,7 +306,13 @@
 
   function messageFeedback(text) {
     const feedback = host.querySelector(".message-feedback");
-    if (feedback) feedback.textContent = text;
+    if (feedback) {
+      feedback.textContent = text;
+      if (mobile) {
+        clearTimeout(messageFeedbackTime);
+        messageFeedbackTime = setTimeout(() => { if (feedback.isConnected) feedback.textContent = ""; },1800);
+      }
+    }
   }
 
   async function sendText() {
@@ -427,7 +439,7 @@
         ${button("发送","tab",{value:"send",pressed:tab === "send"})}
         ${Number.isSafeInteger(current.messageCount) ? messageTab() : ""}
       </div>
-      ${receive ? downloads : tab === "messages" ? button("昵称","nickname",{type:"quiet nickname-button"}) : ""}
+      <div class="session-tools">${receive ? downloads : ""}${!unavailable && current.active ? `<button type="button" class="session-state" data-action="connection" data-value="" aria-label="查看连接与昵称">${icon("wifi")}${wifiDirect ? "Wi-Fi" : "已连接"}${icon("down")}</button>` : ""}</div>
     </div></header>` : `<header class="chrome"><div class="chrome-inner">${appTitle}${downloads}</div></header>`;
     const device = current.peer ? "对方设备" : "电脑";
     const title = sessionEnded ? device + "已结束分享" : terminal ? "连接码已失效" : "暂时连不上" + device;
@@ -447,8 +459,16 @@
           ${unavailable || receive ? "" : button("选择文件","select",{type:"primary send-mobile",glyph:"upload"})}
           ${list(files,empty)}
         </section>` : ""}
-        ${receivedState && !unavailable ? `<footer class="phone-status"><span>${wifiDirect ? "Wi-Fi 直连" : "已连接"}</span><span aria-hidden="true">·</span><span>${safe(current.peer || "我的电脑")}</span></footer>` : ""}
     </div>`;
+  }
+
+  function resizeMessageEditor(input) {
+    if (!mobile || !input) return;
+    const list = host.querySelector(".message-list");
+    const atBottom = list && list.scrollHeight - list.scrollTop - list.clientHeight < 35;
+    input.style.height = "44px";
+    input.style.height = `${Math.min(100,Math.max(44,input.scrollHeight + 2))}px`;
+    if (atBottom) list.scrollTop = list.scrollHeight;
   }
 
   function updateProgress() {
@@ -486,7 +506,7 @@
   function render() {
     const next = JSON.stringify([receivedState, terminal, sessionEnded, networkDown, current.active, current.linked, current.url, current.peer, current.devices, devicesOpen,
       current.addresses, current.canUpdate, availableUpdate?.latest, qrOpen, tab, choosingNative, [...downloadClicks.keys()], [...nativeSentFiles],
-      current.messageCount, messageList.map(message => message.id), unreadMessages, messageSending,
+      current.messageCount, messageList.map(message => message.id), unreadMessages, messageSending, messageNickname,
       current.files.map(({offset, ...file}) => file), [...jobByKey.values()].map(job => job.id)]);
     if (next !== signature) {
       const focused = document.activeElement;
@@ -495,7 +515,7 @@
       const oldScroll = oldMessages?.scrollTop || 0;
       const bottom = !oldMessages || oldMessages.scrollHeight - oldScroll - oldMessages.clientHeight < 30;
       // Preserve the actual editor and its input connection while incoming messages or file state change.
-      if (mobile && tab === "messages" && oldMessages && !networkDown && !terminal && current.active && host.querySelector(".phone-status")) {
+      if (mobile && tab === "messages" && oldMessages && !networkDown && !terminal && current.active && host.querySelector(".session-state")) {
         const snapshot = document.createElement("template");
         snapshot.innerHTML = mobileView();
         const incomingHeader = snapshot.content.querySelector(".phone-toolbar");
@@ -504,12 +524,9 @@
         const incomingList = snapshot.content.querySelector(".message-list");
         if (incomingList && oldMessages.innerHTML !== incomingList.innerHTML) oldMessages.innerHTML = incomingList.innerHTML;
         const editor = host.querySelector("#message-text");
-        if (editor.value !== messageDraft) editor.value = messageDraft;
+        if (editor.value !== messageDraft) { editor.value = messageDraft; resizeMessageEditor(editor); }
         editor.disabled = false;
         host.querySelector('[data-action="message-send"]').disabled = messageSending || !messageDraft.trim();
-        const footer = host.querySelector(".phone-status");
-        const nextFooter = snapshot.content.querySelector(".phone-status");
-        if (footer && nextFooter && footer.innerHTML !== nextFooter.innerHTML) footer.innerHTML = nextFooter.innerHTML;
         signature = next;
         updateMessageViewport();
         oldMessages.scrollTop = bottom ? oldMessages.scrollHeight : oldScroll;
@@ -537,6 +554,7 @@
       const newMessages = host.querySelector(".message-list");
       if (newMessages) newMessages.scrollTop = bottom ? newMessages.scrollHeight : oldScroll;
       const text = document.getElementById("message-text");
+      resizeMessageEditor(text);
       if (messageInput && text && !text.disabled) {
         text.focus({preventScroll:true}); text.setSelectionRange(...messageInput);
       }
@@ -682,8 +700,9 @@
     render();
   }
 
-  function dialogView(title, body, actions) {
-    dialog.innerHTML = `<h2 id="modal-title">${title}</h2>${body}<menu>${actions}</menu>`;
+  function dialogView(title, body, actions, sheet = false) {
+    dialog.classList.toggle("phone-sheet",sheet && mobile);
+    dialog.innerHTML = sheet && mobile ? `<div class="sheet-handle" aria-hidden="true"></div><div class="sheet-heading"><h2 id="modal-title">${title}</h2>${button("关闭","close",{type:"soft",glyph:"x",iconOnly:true})}</div>${body}${actions ? `<menu>${actions}</menu>` : ""}` : `<h2 id="modal-title">${title}</h2>${body}<menu>${actions}</menu>`;
     if (!dialog.open) dialog.showModal();
   }
 
@@ -832,8 +851,15 @@
         return render();
       case "message-send":
         return sendText();
-      case "nickname":
-        return dialogView("设备昵称",`<input id="message-nickname" aria-label="设备昵称" maxlength="24" value="${safe(messageNickname)}" placeholder="自动分配昵称">`,button("取消","close") + button("保存","save-nickname",{type:"primary"}));
+      case "connection": {
+        const ip = current.hostIp || (!wifiDirect ? location.hostname : "");
+        return dialogView("连接详情",`<div class="connection-detail"><span class="tile">${icon(current.peer ? "phone" : "monitor")}</span><div><strong>${safe(current.peer || "我的电脑")}</strong>${ip ? `<span class="connection-ip">${safe(ip)}</span>` : ""}</div><span class="connection-mode">${wifiDirect ? "Wi-Fi 直连" : "已连接"}</span></div><button type="button" class="connection-nickname" data-action="nickname" data-value=""><span>我的昵称</span><span>${safe(messageNickname || "自动分配")}${icon("chevron")}</span></button>`,"",true);
+      }
+      case "nickname": {
+        dialogView(mobile ? "我的昵称" : "设备昵称",`<input id="message-nickname" aria-label="设备昵称" maxlength="24" value="${safe(messageNickname)}" placeholder="自动分配昵称">`,(mobile ? "" : button("取消","close")) + button("保存","save-nickname",{type:"primary"}),mobile);
+        if(mobile) dialog.querySelector("#message-nickname").focus();
+        return;
+      }
       case "save-nickname": {
         const name = dialog.querySelector("#message-nickname")?.value.trim() || "";
         if (/[\x00-\x1f\x7f-\x9f]/.test(name)) return showNotice("设备昵称不能包含控制字符");
@@ -841,6 +867,7 @@
         try { localStorage.setItem("lan-share-nickname",name); } catch (error) {}
         dialog.close();
         if (nativeIdentity) location.href = prefix + "/message-nickname#" + encodeURIComponent(name);
+        render();
         if (mobile) void poll();
         return;
       }
@@ -881,6 +908,7 @@
   host.addEventListener("input", event => {
     if (event.target.id !== "message-text") return;
     messageDraft = event.target.value;
+    resizeMessageEditor(event.target);
     if (messageAttempt && messageAttempt.text !== messageDraft) messageAttempt = null;
     const send = host.querySelector('[data-action="message-send"]');
     if (send) send.disabled = messageSending || !messageDraft.trim();

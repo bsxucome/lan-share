@@ -43,6 +43,7 @@ final class PhoneShareServer implements AutoCloseable {
     private final ContentResolver resolver;
     private final InetAddress address;
     private final int prefixLength;
+    private final boolean wifi;
     private final ServerSocket listener;
     private final String host;
     private final String prefix = "/s/" + randomId() + randomId().substring(0, 16);
@@ -50,6 +51,7 @@ final class PhoneShareServer implements AutoCloseable {
     private final Map<String, Entry> uploads = new LinkedHashMap<>();
     private final Map<String, Message> messages = new LinkedHashMap<>();
     private final Map<String, Integer> messageSenders = new LinkedHashMap<>();
+    private final Map<String, Peer> peers = new LinkedHashMap<>();
     private int nextMessageSender = 1;
     private final Set<Socket> sockets = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private final ThreadPoolExecutor clients = new ThreadPoolExecutor(0, 12, 30, TimeUnit.SECONDS,
@@ -57,6 +59,12 @@ final class PhoneShareServer implements AutoCloseable {
     private volatile boolean active = true;
     private volatile long lastSeen;
     private volatile String peer = "对方设备";
+
+    static final class Peer {
+        final String name, ip;
+        final long lastSeen;
+        Peer(String name, String ip) { this.name = name; this.ip = ip; lastSeen = System.currentTimeMillis(); }
+    }
 
     static final class Message {
         final String id = randomId();
@@ -97,11 +105,12 @@ final class PhoneShareServer implements AutoCloseable {
         }
     }
 
-    PhoneShareServer(Context context, InetAddress address, int prefixLength) throws IOException {
+    PhoneShareServer(Context context, InetAddress address, int prefixLength, boolean wifi) throws IOException {
         app = context.getApplicationContext();
         resolver = app.getContentResolver();
         this.address = address;
         this.prefixLength = prefixLength;
+        this.wifi = wifi;
         listener = new ServerSocket();
         listener.bind(new InetSocketAddress(0), 16);
         host = address.getHostAddress() + ":" + listener.getLocalPort();
@@ -113,6 +122,38 @@ final class PhoneShareServer implements AutoCloseable {
     String url() { return "http://" + host + prefix; }
     boolean linked() { return active && lastSeen != 0 && System.currentTimeMillis() - lastSeen < 11000; }
     String peer() { return peer; }
+    boolean isWifi() { return wifi; }
+    String localIp() { return address.getHostAddress(); }
+
+    synchronized List<Peer> connectedPeers() {
+        if (!active) return Collections.emptyList();
+        long now = System.currentTimeMillis();
+        java.util.Iterator<Peer> records = peers.values().iterator();
+        while (records.hasNext()) if (now - records.next().lastSeen >= 11000) records.remove();
+        return new ArrayList<>(peers.values());
+    }
+
+    private synchronized int senderNumber(String owner) {
+        if (!messageSenders.containsKey(owner)) messageSenders.put(owner, "host".equals(owner) ? 0 : nextMessageSender++);
+        return messageSenders.get(owner);
+    }
+
+    private synchronized void recordPeer(Uri request, String ip, String userAgent) {
+        if (!active) return;
+        String client = request.getQueryParameter("client");
+        String nickname = request.getQueryParameter("nickname");
+        if (client != null && client.matches("[a-f0-9]{24}")) {
+            String owner = "client:" + client;
+            int sender = senderNumber(owner);
+            String name = validNickname(nickname) ? nickname.trim() : "";
+            if (name.isEmpty()) name = String.format(java.util.Locale.ROOT,"设备 %02d",sender);
+            peers.remove("legacy:" + ip);
+            peers.put(owner,new Peer(name,ip));
+        } else {
+            for (Map.Entry<String, Peer> item : peers.entrySet()) if (item.getKey().startsWith("client:") && item.getValue().ip.equals(ip)) return;
+            peers.put("legacy:" + ip,new Peer(userAgent != null && userAgent.contains("Android") ? "另一台手机" : "对方设备",ip));
+        }
+    }
 
     synchronized List<Entry> entries() {
         List<Entry> records = new ArrayList<>(files.values());
@@ -163,8 +204,7 @@ final class PhoneShareServer implements AutoCloseable {
         }
         if (messages.size() >= 1000) throw new BadRequest(429, "本次分享的消息已满，请重新开启分享");
         if (!validNickname(nickname)) throw new BadRequest(400, "设备昵称无效");
-        if (!messageSenders.containsKey(owner)) messageSenders.put(owner, "host".equals(owner) ? 0 : nextMessageSender++);
-        int sender = messageSenders.get(owner);
+        int sender = senderNumber(owner);
         String name = nickname.trim();
         if (name.isEmpty()) name = sender == 0 ? "分享手机" : String.format(java.util.Locale.ROOT, "设备 %02d", sender);
         Message message = new Message(owner, sender, name, text, ip);
@@ -241,6 +281,7 @@ final class PhoneShareServer implements AutoCloseable {
                     lastSeen = System.currentTimeMillis();
                     String ua = headers.get("user-agent");
                     if (ua != null) peer = ua.contains("Android") || ua.contains("iPhone") ? "另一台手机" : "对方设备";
+                    recordPeer(Uri.parse(request[1]),client.getInetAddress().getHostAddress(),ua);
                 }
                 sendJson(output, 200, state());
                 return;
@@ -432,6 +473,7 @@ final class PhoneShareServer implements AutoCloseable {
         JSONArray rows = new JSONArray();
         for (Entry file : entries()) rows.put(view(file));
         return new JSONObject().put("active", active).put("linked", linked()).put("peer", "另一台手机").put("files", rows)
+                .put("hostIp", address.getHostAddress())
                 .put("messageCount", active ? messages.size() : 0);
     }
 
@@ -520,7 +562,7 @@ final class PhoneShareServer implements AutoCloseable {
 
     void end() {
         stopAcceptingTransfers();
-        synchronized (this) { messages.clear(); messageSenders.clear(); }
+        synchronized (this) { messages.clear(); messageSenders.clear(); peers.clear(); }
         for (Entry entry : entries()) {
             if (entry.stage != null) synchronized (entry) {
                 if (!"done".equals(entry.status)) entry.stage.delete();

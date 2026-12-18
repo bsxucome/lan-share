@@ -194,6 +194,7 @@ function state(active, admin) {
     active: Boolean(active),
     linked: Boolean(active && Date.now() - active.lastSeen < 10500),
     url: admin ? active?.url : undefined,
+    hostIp: !admin && active ? active.adapter.address : undefined,
     files: files.map(fileView),
     messageCount: active && !active.closing ? active.messages.size : 0,
     devices: admin ? devices : undefined,

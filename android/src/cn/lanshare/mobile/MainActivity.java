@@ -147,6 +147,7 @@ public final class MainActivity extends Activity {
     private PhoneShareServer retiredHost;
     private PhoneHostView hostView;
     private View homeRoot;
+    private TextView homeNetworkLabel;
     private AppUpdater updater;
 
     @Override public void onCreate(Bundle saved) {
@@ -237,9 +238,62 @@ public final class MainActivity extends Activity {
     }
 
     private GradientDrawable homeOutline(int strokeColor) {
-        GradientDrawable drawable = background(Color.WHITE, 8);
+        return homeOutline(strokeColor,8);
+    }
+
+    private GradientDrawable homeOutline(int strokeColor, int radius) {
+        GradientDrawable drawable = background(Color.WHITE, radius);
         drawable.setStroke(dp(1), strokeColor);
         return drawable;
+    }
+
+    private LinearLayout homeTile(String title, int image, boolean primary, View.OnClickListener action) {
+        LinearLayout tile = column();
+        tile.setPadding(dp(15),dp(18),dp(15),dp(16));
+        tile.setGravity(Gravity.START);
+        int color = primary ? Color.WHITE : PhoneHostView.INK;
+        tile.setBackground(primary ? homeRipple(PhoneHostView.ACCENT,17) :
+                new RippleDrawable(ColorStateList.valueOf(HOME_PRESS),homeOutline(HOME_LINE,17),null));
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(image);
+        icon.setColorFilter(color);
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        tile.addView(icon,new LinearLayout.LayoutParams(dp(34),dp(34)));
+        tile.addView(new View(this),new LinearLayout.LayoutParams(-1,0,1));
+        TextView label = text(title,17,true);
+        label.setTextColor(color);
+        label.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        tile.addView(label,new LinearLayout.LayoutParams(-1,-2));
+        tile.setContentDescription(title);
+        tile.setOnClickListener(action);
+        tile.setFocusable(true);
+        tile.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override public void onInitializeAccessibilityNodeInfo(View host, android.view.accessibility.AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host,info);
+                info.setClassName(Button.class.getName());
+            }
+        });
+        return tile;
+    }
+
+    private void updateHomeNetwork() {
+        if (homeNetworkLabel == null || homeRoot == null || !homeRoot.isShown()) return;
+        ConnectivityManager manager = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        boolean wifi = false;
+        boolean ethernet = false;
+        for (Network network : manager.getAllNetworks()) {
+            NetworkCapabilities caps = manager.getNetworkCapabilities(network);
+            if (caps == null) continue;
+            wifi |= caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+            ethernet |= caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
+        }
+        homeNetworkLabel.setText(wifi ? "Wi-Fi 已连接" : ethernet ? "局域网已连接" : "请连接 Wi-Fi 或开启热点");
+        Drawable indicator = getDrawable(R.drawable.ic_wifi_connection).mutate();
+        indicator.setTint(wifi || ethernet ? 0xff2b735d : HOME_MUTED);
+        indicator.setBounds(0,0,dp(16),dp(16));
+        homeNetworkLabel.setCompoundDrawables(indicator,null,null,null);
+        homeNetworkLabel.setCompoundDrawablePadding(dp(7));
     }
 
     private void showHome() {
@@ -251,88 +305,87 @@ public final class MainActivity extends Activity {
         LinearLayout screen = column();
         screen.setBackgroundColor(PhoneHostView.SURFACE);
         applyBars(PhoneHostView.SURFACE, true);
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(21),dp(13),dp(21),dp(13));
+        ImageView brand = new ImageView(this);
+        brand.setImageResource(R.drawable.ic_share_swap);
+        brand.setBackground(background(PhoneHostView.ACCENT,11));
+        brand.setPadding(dp(7),dp(7),dp(7),dp(7));
+        header.addView(brand,new LinearLayout.LayoutParams(dp(35),dp(35)));
+        TextView title = text("局域网分享",19,true);
+        title.setPadding(dp(10),0,0,0);
+        if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
+        header.addView(title,new LinearLayout.LayoutParams(0,-2,1));
+        screen.addView(header,new LinearLayout.LayoutParams(-1,-2));
+
         LinearLayout form = column();
         form.setBackgroundColor(PhoneHostView.SURFACE);
-        form.setPadding(dp(24), dp(14), dp(24), dp(12));
-        form.addView(new View(this), new LinearLayout.LayoutParams(-1, 0, 1));
-        ImageView devices = new ImageView(this);
-        devices.setImageResource(R.drawable.ic_share_devices);
-        devices.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        devices.setBackground(background(0xffe3ebf1, 19));
-        devices.setPadding(dp(11), dp(11), dp(11), dp(11));
-        LinearLayout.LayoutParams mark = new LinearLayout.LayoutParams(dp(70), dp(64));
-        mark.gravity = Gravity.CENTER_HORIZONTAL;
-        form.addView(devices, mark);
+        form.setPadding(dp(20),0,dp(20),dp(52));
+        form.addView(new View(this),new LinearLayout.LayoutParams(-1,0,1));
+        homeNetworkLabel = text("",12,false);
+        homeNetworkLabel.setTextColor(HOME_MUTED);
+        LinearLayout.LayoutParams networkSpace = new LinearLayout.LayoutParams(-1,-2);
+        networkSpace.bottomMargin=dp(14);
+        form.addView(homeNetworkLabel,networkSpace);
+        LinearLayout actions = new LinearLayout(this);
+        LinearLayout.LayoutParams scanSpace = new LinearLayout.LayoutParams(0,dp(134),1);
+        scanSpace.rightMargin=dp(10);
+        actions.addView(homeTile("扫一扫",R.drawable.ic_scan_connection,true,view -> requestScan()),scanSpace);
+        actions.addView(homeTile(hosted==null ? "开启分享" : "查看连接码",R.drawable.ic_share_qr,false,view -> requestPhoneHost()),new LinearLayout.LayoutParams(0,dp(134),1));
+        form.addView(actions,new LinearLayout.LayoutParams(-1,-2));
 
-        TextView title = text("局域网分享", 24, true);
-        title.setIncludeFontPadding(false);
-        title.setGravity(Gravity.CENTER);
-        if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
-        LinearLayout.LayoutParams titleSpace = new LinearLayout.LayoutParams(-1, -2);
-        titleSpace.topMargin = dp(17);
-        titleSpace.bottomMargin = dp(28);
-        form.addView(title, titleSpace);
-        Button scan = button("扫一扫", true, view -> requestScan());
-        iconLabel(scan, "扫一扫", R.drawable.ic_scan_connection, Color.WHITE);
-        scan.setTextSize(15);
-        scan.setStateListAnimator(null);
-        scan.setBackground(homeRipple(PhoneHostView.ACCENT, 13));
-        form.addView(scan, new LinearLayout.LayoutParams(-1, dp(51)));
-        Button hostButton = button(hosted == null ? "开启分享" : "查看连接码", false, view -> requestPhoneHost());
-        iconLabel(hostButton, hosted == null ? "开启分享" : "查看连接码", R.drawable.ic_share_qr, PhoneHostView.ACCENT);
-        hostButton.setTextColor(PhoneHostView.INK);
-        hostButton.setStateListAnimator(null);
-        hostButton.setBackground(new RippleDrawable(ColorStateList.valueOf(HOME_PRESS), homeOutline(HOME_LINE), null));
-        LinearLayout.LayoutParams hostSpace = new LinearLayout.LayoutParams(-1, dp(47));
-        hostSpace.topMargin = dp(9);
-        form.addView(hostButton, hostSpace);
-
-        LinearLayout fields = homeAddressForm();
-        fields.setVisibility(View.GONE);
-        Button enter = button("输入连接地址", false, view -> {
-            boolean open = fields.getVisibility() != View.VISIBLE;
-            if (!open) hideAddressKeyboard();
-            fields.setVisibility(open ? View.VISIBLE : View.GONE);
-            ((Button) view).setText(open ? "收起连接地址" : "输入连接地址");
-        });
-        enter.setTextColor(HOME_MUTED);
+        Button enter = button("输入连接地址",false,view -> showAddressSheet());
+        iconLabel(enter,"输入连接地址",R.drawable.ic_connection_link,HOME_MUTED);
+        enter.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        enter.setTextColor(PhoneHostView.INK);
         enter.setStateListAnimator(null);
-        enter.setBackground(homeRipple(Color.TRANSPARENT, 10));
-        LinearLayout.LayoutParams manual = new LinearLayout.LayoutParams(-2, -2);
-        manual.gravity = Gravity.CENTER_HORIZONTAL;
-        manual.topMargin = dp(5);
-        form.addView(enter, manual);
-        form.addView(fields, new LinearLayout.LayoutParams(-1, -2));
-        form.addView(new View(this), new LinearLayout.LayoutParams(-1, 0, 1));
+        enter.setBackground(new RippleDrawable(ColorStateList.valueOf(HOME_PRESS),homeOutline(HOME_LINE,13),null));
+        Drawable arrow=getDrawable(R.drawable.ic_chevron_right).mutate();
+        arrow.setBounds(0,0,dp(16),dp(16));
+        enter.setCompoundDrawables(null,null,arrow,null);
+        LinearLayout.LayoutParams manual = new LinearLayout.LayoutParams(-1,dp(53));
+        manual.topMargin=dp(13);
+        form.addView(enter,manual);
+        form.addView(new View(this),new LinearLayout.LayoutParams(-1,0,1));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.addView(form,new ScrollView.LayoutParams(-1,-2));
+        screen.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        LinearLayout footerArea=column();
+        footerArea.setBackgroundColor(PhoneHostView.SURFACE);
+        footerArea.setPadding(dp(20),0,dp(20),dp(12));
+        addHomeDivider(footerArea);
         Button downloads = button("下载记录", false, view -> showDownloads());
+        iconLabel(downloads,"下载记录",R.drawable.ic_download_history,HOME_MUTED);
         downloads.setTextColor(HOME_MUTED);
         downloads.setTextSize(13);
         downloads.setStateListAnimator(null);
         downloads.setBackground(homeRipple(Color.TRANSPARENT, 10));
-        LinearLayout.LayoutParams history = new LinearLayout.LayoutParams(-2, -2);
-        history.gravity = Gravity.CENTER_HORIZONTAL;
         LinearLayout footer = new LinearLayout(this);
         footer.setGravity(Gravity.CENTER);
-        footer.addView(downloads, new LinearLayout.LayoutParams(-2, -2));
+        footer.addView(downloads,new LinearLayout.LayoutParams(0,dp(48),1));
+        View divider = new View(this);
+        divider.setBackgroundColor(HOME_LINE);
+        footer.addView(divider,new LinearLayout.LayoutParams(dp(1),dp(30)));
         Button updates = button("检查更新", false, view -> {
             if (hosted != null || startingHost) toast("请先结束分享再更新");
             else updater.check(true);
         });
+        iconLabel(updates,"检查更新",R.drawable.ic_refresh_share,HOME_MUTED);
         updates.setTextColor(HOME_MUTED);
         updates.setTextSize(13);
         updates.setStateListAnimator(null);
         updates.setBackground(homeRipple(Color.TRANSPARENT, 10));
-        footer.addView(updates, new LinearLayout.LayoutParams(-2, -2));
-        form.addView(footer, history);
-
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        scroll.addView(form, new ScrollView.LayoutParams(-1, -2));
-        screen.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        footer.addView(updates,new LinearLayout.LayoutParams(0,dp(48),1));
+        footerArea.addView(footer,new LinearLayout.LayoutParams(-1,-2));
+        screen.addView(footerArea,new LinearLayout.LayoutParams(-1,-2));
         screen.setFocusableInTouchMode(true);
         homeRoot = screen;
         setContentView(screen);
         screen.requestFocus();
+        updateHomeNetwork();
     }
 
     private void iconLabel(Button button, String label, int icon, int tint) {
@@ -367,7 +420,7 @@ public final class MainActivity extends Activity {
             PhoneShareServer session = null;
             try {
                 HostAddress endpoint = hostAddress();
-                if (endpoint != null) session = new PhoneShareServer(this, endpoint.address, endpoint.prefixLength);
+                if (endpoint != null) session = new PhoneShareServer(this, endpoint.address, endpoint.prefixLength, endpoint.wifi);
             } catch (IOException | RuntimeException ignored) {}
             PhoneShareServer created = session;
             runOnUiThread(() -> {
@@ -386,9 +439,11 @@ public final class MainActivity extends Activity {
     private static final class HostAddress {
         final InetAddress address;
         final int prefixLength;
-        HostAddress(InetAddress address, int prefixLength) {
+        final boolean wifi;
+        HostAddress(InetAddress address, int prefixLength, boolean wifi) {
             this.address = address;
             this.prefixLength = prefixLength;
+            this.wifi = wifi;
         }
     }
 
@@ -403,7 +458,7 @@ public final class MainActivity extends Activity {
             for (LinkAddress address : properties.getLinkAddresses()) {
                 if (address.getAddress().getAddress().length == 4
                         && privateAddress(address.getAddress().getHostAddress())) {
-                    return new HostAddress(address.getAddress(), address.getPrefixLength());
+                    return new HostAddress(address.getAddress(), address.getPrefixLength(), caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI));
                 }
             }
         }
@@ -415,7 +470,7 @@ public final class MainActivity extends Activity {
             for (InterfaceAddress item : iface.getInterfaceAddresses()) {
                 InetAddress address = item.getAddress();
                 if (address != null && address.getAddress().length == 4 && item.getNetworkPrefixLength() > 0
-                        && privateAddress(address.getHostAddress())) return new HostAddress(address, item.getNetworkPrefixLength());
+                        && privateAddress(address.getHostAddress())) return new HostAddress(address, item.getNetworkPrefixLength(), true);
             }
         }
         return null;
@@ -464,10 +519,9 @@ public final class MainActivity extends Activity {
         catch (ActivityNotFoundException ignored) { toast("无法打开文件选择器"); }
     }
 
-    private LinearLayout homeAddressForm() {
-        LinearLayout fields = column();
-        fields.setBackgroundColor(Color.WHITE);
-        fields.setPadding(0, dp(10), 0, dp(8));
+    private void showAddressSheet() {
+        PhoneSheet sheet = new PhoneSheet(this,"连接地址");
+        LinearLayout fields = sheet.body;
         EditText addressField = new EditText(this);
         addressField.setId(View.generateViewId());
         addressField.setTextColor(INK);
@@ -486,10 +540,7 @@ public final class MainActivity extends Activity {
         outline.addState(new int[]{}, homeOutline(HOME_LINE));
         addressField.setBackground(outline);
 
-        TextView label = text("对方的连接地址", 13, false);
-        label.setTextColor(HOME_MUTED);
-        label.setLabelFor(addressField.getId());
-        fields.addView(label, new LinearLayout.LayoutParams(-1, -2));
+        addressField.setContentDescription("连接地址");
         LinearLayout.LayoutParams fieldSpace = new LinearLayout.LayoutParams(-1, -2);
         fieldSpace.setMargins(0, dp(5), 0, dp(8));
         fields.addView(addressField, fieldSpace);
@@ -503,7 +554,9 @@ public final class MainActivity extends Activity {
         pasteSpace.setMargins(0, 0, dp(8), 0);
         buttons.addView(paste, pasteSpace);
 
-        Button submit = button("连接", true, view -> connect(addressField.getText().toString()));
+        Button submit = button("连接", true, view -> {
+            if (connect(addressField.getText().toString())) sheet.dialog.dismiss();
+        });
         StateListDrawable submitBackground = new StateListDrawable();
         submitBackground.addState(new int[]{-android.R.attr.state_enabled}, background(0xff6a798b, 8));
         submitBackground.addState(new int[]{}, homeRipple(HOME_ACCENT, 8));
@@ -521,9 +574,9 @@ public final class MainActivity extends Activity {
             if (submit.isEnabled()) submit.performClick();
             return true;
         });
-        buttons.addView(submit, new LinearLayout.LayoutParams(-2, -2));
+        buttons.addView(submit, new LinearLayout.LayoutParams(0,dp(46),1));
         fields.addView(buttons, new LinearLayout.LayoutParams(-1, -2));
-        return fields;
+        sheet.show(addressField);
     }
 
     private void pasteLink(EditText addressField) {
@@ -553,16 +606,16 @@ public final class MainActivity extends Activity {
                 octets[0] == 192 && octets[1] == 168;
     }
 
-    private void connect(String raw) {
+    private boolean connect(String raw) {
         Matcher link = LINK.matcher(raw.trim());
         if (!link.matches() || !privateAddress(link.group(1))) {
             toast("请扫描局域网分享的连接码");
-            return;
+            return false;
         }
         int port = Integer.parseInt(link.group(2));
         if (port < 1 || port > 65535) {
             toast("连接地址无效");
-            return;
+            return false;
         }
         connection = "http://" + link.group(1) + ":" + port + link.group(3);
         lastLink = connection;
@@ -570,6 +623,7 @@ public final class MainActivity extends Activity {
         scanning = false;
         closeCamera();
         showWeb();
+        return true;
     }
 
     private void showWeb() {
@@ -1271,6 +1325,11 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         if (scanning && camera == null) showScanner();
+        updateHomeNetwork();
+    }
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) updateHomeNetwork();
     }
     @Override public void onBackPressed() {
         if (web != null || scanning || connectionProblem || hostView != null) showHome();

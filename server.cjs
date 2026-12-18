@@ -19,6 +19,9 @@ const releaseBase = "https://github.com/bsxucome/lan-share/releases/download/";
 let updating = false;
 let closeDesktopWindow;
 const inbox = path.join(process.env.LAN_SHARE_INBOX || path.join(os.homedir(), "Downloads"), "局域网分享");
+const settingsDirectory = process.env.LAN_SHARE_SETTINGS_DIR || path.join(process.env.LOCALAPPDATA || os.homedir(), "LanShare");
+const settingsFile = path.join(settingsDirectory, "settings.json");
+let receiveMode = loadReceiveMode();
 const chunkSize = 4 * 1024 * 1024;
 const adminKey = randomBytes(32).toString("hex");
 const endedListeners = new Map();
@@ -45,6 +48,31 @@ class RequestError extends Error {
     this.status = status;
     this.fields = fields;
   }
+}
+
+function loadReceiveMode() {
+  try {
+    const {receiveMode: mode} = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
+    return mode === "auto" ? "auto" : "manual";
+  } catch (error) {
+    if (error.code === "ENOENT") return "auto";
+    console.error("接收设置读取失败", error.message);
+    return "manual";
+  }
+}
+
+function saveReceiveMode(mode) {
+  if (!["auto", "manual"].includes(mode)) throw new RequestError(400, "无效的接收方式");
+  fs.mkdirSync(settingsDirectory, {recursive: true});
+  const temporary = settingsFile + "." + randomBytes(8).toString("hex") + ".tmp";
+  try {
+    fs.writeFileSync(temporary, JSON.stringify({receiveMode: mode}) + "\n", {flag: "wx"});
+    fs.renameSync(temporary, settingsFile);
+    receiveMode = mode;
+  } finally {
+    if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
+  }
+  return {receiveMode};
 }
 
 const ipv4 = address => address.split(".").reduce((result, octet) => (result << 8) | Number(octet), 0);
@@ -170,6 +198,7 @@ function state(active, admin) {
     addresses: admin ? interfaces() : undefined,
     version: admin ? appVersion : undefined,
     canUpdate: admin ? desktopWindow : undefined,
+    receiveMode: admin ? receiveMode : undefined,
   };
 }
 
@@ -399,6 +428,12 @@ async function reserveUpload(active, fields, kind) {
   if (existing) return existing;
   const file = newFile(kind, name, size);
   file.filename = path.join(active.temp, file.id);
+  if (kind === "in" && receiveMode === "manual") {
+    file.status = "pending";
+    active.uploads.set(uploadKey, file);
+    active.files.set(file.id, file);
+    return file;
+  }
   await fsp.writeFile(file.filename, "", {flag: "wx"});
   stillActive(active);
   const prior = active.uploads.get(uploadKey);
@@ -409,6 +444,23 @@ async function reserveUpload(active, fields, kind) {
   active.uploads.set(uploadKey, file);
   active.files.set(file.id, file);
   return file;
+}
+
+async function decideIncoming(active, id, accepted) {
+  const file = active.files.get(id);
+  if (!file || file.kind !== "in") throw new RequestError(404, "找不到接收请求");
+  if (file.status !== "pending" || file.busy) throw new RequestError(409, "接收请求已经处理，请刷新记录");
+  if (!accepted) {
+    file.status = "rejected";
+    return fileView(file);
+  }
+  file.busy = true;
+  try {
+    await fsp.writeFile(file.filename, "", {flag: "wx"});
+    stillActive(active);
+    file.status = "accepted";
+    return fileView(file);
+  } finally { file.busy = false; }
 }
 
 async function storeCompleted(active, file) {
@@ -443,6 +495,10 @@ async function storeCompleted(active, file) {
 }
 
 async function acceptChunk(active, file, req) {
+  if (file.status === "pending" || file.status === "rejected") {
+    req.resume();
+    throw new RequestError(409, file.status === "pending" ? "等待电脑确认接收" : "电脑已拒绝接收", {offset: 0});
+  }
   if (file.busy) {
     req.resume();
     throw new RequestError(409, "文件正在接收", {offset: file.offset});
@@ -548,6 +604,8 @@ async function download(active, file, req, res) {
 
 async function api(active, admin, route, req, res) {
   const method = req.method;
+  if (admin && route === "/settings" && method === "GET") return json(res, 200, {receiveMode});
+  if (admin && route === "/settings" && method === "POST") return json(res, 200, saveReceiveMode((await readJson(req))?.receiveMode));
   if (admin && route === "/update/check" && method === "GET") return json(res, 200, await checkUpdate());
   if (admin && route === "/update/install" && method === "POST") {
     const {version} = await readJson(req);
@@ -571,6 +629,8 @@ async function api(active, admin, route, req, res) {
   }
   if (!active) throw new RequestError(410, "分享未开启");
   stillActive(active);
+  const incoming = admin && method === "POST" && /^\/incoming\/([a-f0-9]{32})\/(accept|reject)$/.exec(route);
+  if (incoming) return json(res, 200, await tracked(active, decideIncoming(active, incoming[1], incoming[2] === "accept")));
   const reveal = admin && method === "POST" && /^\/reveal\/([a-f0-9]{32})$/.exec(route);
   if (reveal) {
     const file = active.files.get(reveal[1]);

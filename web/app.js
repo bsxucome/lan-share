@@ -28,6 +28,8 @@
     archive:'<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M10 4v6h4V4m-4 11h4"/>',
     check:'<path d="m5 12 4 4L19 6"/>',
     copy:'<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+    update:'<path d="M20 7v5h-5M4 17v-5h5M5.9 7a7 7 0 0 1 11.8-1L20 9M4 15l2.3 3A7 7 0 0 0 18 17"/>',
+    settings:'<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.5" fill="var(--surface)"/><circle cx="15" cy="17" r="2.5" fill="var(--surface)"/>',
   };
   const icon = name => `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
   const appTitle = '<h1><img src="/icon.svg" width="32" height="32" alt="">局域网分享</h1>';
@@ -71,6 +73,7 @@
   let availableUpdate = null;
   let checkingUpdate = false;
   host.classList.toggle("mobile", mobile);
+  document.documentElement.classList.toggle("desktop-mode", !mobile);
 
   function randomKey() {
     return Array.from(crypto.getRandomValues(new Uint8Array(12)), byte => byte.toString(16).padStart(2, "0")).join("");
@@ -119,7 +122,7 @@
   }
 
   function showProgress(file) {
-    return file.status !== "done" && (file.kind !== "out" || file.status !== "ready");
+    return !["done","pending","accepted","rejected"].includes(file.status) && (file.kind !== "out" || file.status !== "ready");
   }
 
   function wantedDownload(file) {
@@ -136,8 +139,17 @@
   function row(file) {
     const desktop = !mobile;
     const sentToken = nativeSentFiles.get(file.id);
+    const ownUpload = mobile ? file.kind === "in" : file.kind === "stage";
+    const hasJob = [...jobByKey.values()].some(job => job.id === file.id);
     let action = "";
-    if (wantedDownload(file)) {
+    if (file.status === "rejected") {
+      action = '<span class="meta rejected">已拒绝</span>';
+    } else if (file.status === "pending") {
+      if (desktop) action = `<div class="incoming-actions">${button("拒绝","reject-incoming",{value:file.id})}${button("接收","accept-incoming",{type:"primary",value:file.id})}</div>`;
+      else action = `<span class="meta">${terminal ? "未接收" : "等待对方接收"}</span>`;
+    } else if (file.status === "accepted") {
+      action = mobile && !terminal && !hasJob ? button("重选续传","select",{value:file.id}) : `<span class="meta">${terminal ? "已中断" : "等待发送"}</span>`;
+    } else if (wantedDownload(file)) {
       action = button(file.status === "paused" ? "继续" : android ? "接收" : "下载", "download",
         {type:"soft", value:file.id, disabled:networkDown});
     } else if (desktop && file.status === "ready") {
@@ -153,7 +165,7 @@
       }
     } else if (mobile && terminal) {
       action = file.status === "ready" ? '<span class="meta">未接收</span>' : '<span class="meta">已中断</span>';
-    } else if (file.status === "paused" && file.kind !== "out" && ![...jobByKey.values()].some(job => job.id === file.id)) {
+    } else if (file.status === "paused" && ownUpload && !hasJob) {
       action = button("重选续传", "select", {value:file.id});
     }
     return `<li class="record" data-file="${file.id}">
@@ -251,7 +263,7 @@
     else if (networkDown) panel = '<p class="empty">本机程序已断开，正在重连…</p>' + panel;
     else if (!receivedState) panel = '<p class="empty">正在连接…</p>';
     return `<header class="chrome"><div class="chrome-inner">${appTitle}
-      <div class="tools">${current.canUpdate ? button(availableUpdate ? "有新版本" : "检查更新","update",{type:"quiet"}) : ""}${active ? button("结束分享","end",{type:"quiet",glyph:"end"}) : ""}</div></div></header>
+      <div class="tools">${button("设置","settings",{type:"quiet",glyph:"settings"})}${current.canUpdate ? button(availableUpdate ? "有新版本" : "检查更新","update",{type:"quiet",glyph:"update"}) : ""}${active ? button("结束分享","end",{type:"quiet",glyph:"end"}) : ""}</div></div></header>
       <div class="body">${panel}</div>`;
   }
 
@@ -346,6 +358,12 @@
       if (mobile && !next.active) {
         sessionEnded = terminal = true;
       }
+      if (!terminal) {
+        for (const job of jobByKey.values()) {
+          if (job.waiting && next.files.some(file => file.id === job.id && file.status !== "pending")) job.waiting = false;
+        }
+        startQueuedUploads();
+      }
       for (const [id, clickedAt] of downloadClicks) {
         const file = current.files.find(entry => entry.id === id);
         if (!file || file.status === "done" || (file.status !== "active" && Date.now() - clickedAt > 7000)) downloadClicks.delete(id);
@@ -390,6 +408,8 @@
         let stored = await api("/upload","POST",{name:file.name,size:file.size,key});
         job.id = stored.id;
         if (job.localToken) nativeSentFiles.set(stored.id, job.localToken);
+        if (stored.status === "pending") return "waiting";
+        if (stored.status === "rejected") return "rejected";
         if (stored.status === "done" || stored.kind === "out") return;
         do {
           if (terminal) throw Object.assign(new Error("分享已结束"), {status:410});
@@ -412,7 +432,7 @@
     if (terminal) return;
     for (const [id, job] of jobByKey) {
       if (uploadsRunning >= 2) return;
-      if (job.running) continue;
+      if (job.running || job.waiting) continue;
       job.running = true;
       uploadsRunning++;
       void runQueuedUpload(id,job);
@@ -420,16 +440,18 @@
   }
 
   async function runQueuedUpload(id,job) {
+    let waiting = false;
     try {
-      await upload(job);
-      try {
-        localStorage.removeItem(job.storageKey);
-      } catch (error) {}
+      const result = await upload(job);
+      waiting = result === "waiting";
+      if (!waiting) { try { localStorage.removeItem(job.storageKey); } catch (error) {} }
     } catch (error) {
       if (!terminal) showNotice(error.message);
     } finally {
       uploadsRunning--;
-      jobByKey.delete(id);
+      job.running = false;
+      job.waiting = waiting;
+      if (!waiting || terminal) jobByKey.delete(id);
       startQueuedUploads();
       void poll();
     }
@@ -494,6 +516,24 @@
 
   async function handle(action, value) {
     switch (action) {
+      case "settings": {
+        const {receiveMode} = await api("/settings");
+        return dialogView("设置", `<fieldset class="receive-settings"><legend>接收方式</legend>
+          <label class="receive-option"><span><strong>自动接收</strong><small>直接接收新文件</small></span><input type="radio" name="receive-mode" value="auto"${receiveMode === "auto" ? " checked" : ""}></label>
+          <label class="receive-option"><span><strong>手动接收</strong><small>收到请求后，可选择接收或拒绝</small></span><input type="radio" name="receive-mode" value="manual"${receiveMode === "manual" ? " checked" : ""}></label>
+        </fieldset>`, button("取消","close") + button("保存","save-settings",{type:"primary"}));
+      }
+      case "save-settings": {
+        const selected = dialog.querySelector('input[name="receive-mode"]:checked');
+        if (!selected) return;
+        await api("/settings","POST",{receiveMode:selected.value});
+        dialog.close();
+        return showNotice("设置已保存");
+      }
+      case "accept-incoming":
+      case "reject-incoming":
+        await api(`/incoming/${value}/${action === "accept-incoming" ? "accept" : "reject"}`,"POST",{});
+        return poll();
       case "update":
         return checkUpdate(true);
       case "install-update":
@@ -525,7 +565,7 @@
       case "close":
         return dialog.close();
       case "end":
-        if (current.files.some(file => file.status !== "done")) return dialogView("结束分享？",
+        if (current.files.some(file => !["done","rejected"].includes(file.status))) return dialogView("结束分享？",
           "<p>未完成的传输将停止。</p>",button("取消","close") + button("结束分享","confirm-end",{type:"primary"}));
         return handle("confirm-end");
       case "confirm-end":

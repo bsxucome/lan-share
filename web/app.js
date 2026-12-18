@@ -192,15 +192,32 @@
     return `<svg class="qr" viewBox="0 0 ${size} ${size}" role="img" aria-label="局域网连接二维码"><path fill="currentColor" shape-rendering="crispEdges" d="${drawing}"/></svg>`;
   }
 
+  function networkName(label) {
+    const wifi = /^(?:WLAN|Wi[\s-]?Fi|无线网络连接)(?:\s+(\d+))?$/i.exec(label);
+    return wifi ? "Wi-Fi" + (wifi[1] ? " " + wifi[1] : "") : label;
+  }
+
+  function syncNetworkPicker(selector) {
+    const selected = selector?.selectedOptions[0];
+    if (!selected) return;
+    const field = selector.closest(".network-picker");
+    field.querySelector(".network-name").textContent = selected.dataset.name;
+    field.querySelector(".network-address").textContent = selected.value;
+  }
+
   function desktopView() {
     const {active, linked, url, addresses, files} = current;
     let panel;
     if (!active) {
-      const options = addresses.map(entry => `<option value="${safe(entry.address)}">${safe(entry.label)} · ${safe(entry.address)}</option>`).join("");
+      const options = addresses.map(entry => `<option value="${safe(entry.address)}" data-name="${safe(networkName(entry.label))}">${safe(networkName(entry.label))} · ${safe(entry.address)}</option>`).join("");
       panel = `<section class="intro">
         ${tile("qr")}<h2>开启局域网分享</h2>
         ${options ? `<div class="network-choices">
-          <select aria-label="局域网地址" id="adapter">${options}</select>
+          <label class="network-picker">
+            <span class="network-info" aria-hidden="true"><span class="network-name">${safe(networkName(addresses[0].label))}</span><span class="network-address">${safe(addresses[0].address)}</span></span>
+            <svg class="network-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5.5 8 4.5 4.5L14.5 8"/></svg>
+            <select aria-label="局域网地址" id="adapter">${options}</select>
+          </label>
           ${button("开启分享","start",{type:"primary"})}
         </div>` : `<p>连接 Wi-Fi 或有线网络后重试。</p>${button("刷新","refresh")}`}
       </section>`;
@@ -301,9 +318,13 @@
       const previousAddress = address && address.value;
       host.innerHTML = mobile ? mobileView() : desktopView();
       host.setAttribute("aria-busy", "false");
+      const selector = document.getElementById("adapter");
       if (previousAddress) {
-        const selector = document.getElementById("adapter");
         if (selector && [...selector.options].some(option => option.value === previousAddress)) selector.value = previousAddress;
+      }
+      if (selector) {
+        syncNetworkPicker(selector);
+        if (focused === address) selector.focus({preventScroll:true});
       }
       if (key && host.querySelector(`[data-action="${key}"][data-value="${value}"]`)) {
         host.querySelector(`[data-action="${key}"][data-value="${value}"]`).focus({preventScroll:true});
@@ -574,6 +595,9 @@
     } finally {
       control.disabled = false;
     }
+  });
+  host.addEventListener("change", event => {
+    if (event.target.id === "adapter") syncNetworkPicker(event.target);
   });
   picker.addEventListener("change", () => {
     const files = [...picker.files];

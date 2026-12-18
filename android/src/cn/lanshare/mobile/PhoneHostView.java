@@ -264,22 +264,29 @@ final class PhoneHostView extends LinearLayout {
         LinearLayout tabs = new LinearLayout(getContext());
         Button receive = button("接收", !sending && !messaging, () -> { messaging = false; sending = false; showTransfers(); });
         Button send = button("发送", sending && !messaging, () -> { messaging = false; sending = true; showTransfers(); });
-        LayoutParams receiveSpace = new LayoutParams(-2, -2);
+        LayoutParams receiveSpace = new LayoutParams(0, dp(44), 1);
         receiveSpace.rightMargin = dp(6);
         tabs.addView(receive, receiveSpace);
-        tabs.addView(send);
+        tabs.addView(send, new LayoutParams(0, dp(44), 1));
         messageTab = button("消息", messaging, () -> { messaging = true; unreadMessages = false; showTransfers(); });
-        LayoutParams messageSpace = new LayoutParams(-2, -2);
+        LayoutParams messageSpace = new LayoutParams(0, dp(44), 1);
         messageSpace.leftMargin = dp(6);
         tabs.addView(messageTab, messageSpace);
         styleMessageTab();
         if (!sending && !messaging) {
-            View spacer = new View(getContext());
-            tabs.addView(spacer, new LayoutParams(0, 0, 1));
-            tabs.addView(button("下载记录", false, downloads));
+            LayoutParams actionSpace = new LayoutParams(0, dp(44), 1.35f);
+            actionSpace.leftMargin = dp(6);
+            tabs.addView(button("下载记录", false, downloads), actionSpace);
         } else if (messaging) {
-            tabs.addView(new View(getContext()), new LayoutParams(0,0,1));
-            tabs.addView(button("昵称", false, this::editNickname));
+            LayoutParams actionSpace = new LayoutParams(0, dp(44), 1);
+            actionSpace.leftMargin = dp(6);
+            tabs.addView(button("昵称", false, this::editNickname), actionSpace);
+        }
+        for (int i = 0; i < tabs.getChildCount(); i++) {
+            Button tab = (Button) tabs.getChildAt(i);
+            tab.setMinWidth(0);
+            tab.setMinimumWidth(0);
+            tab.setPadding(dp(4),dp(4),dp(4),dp(4));
         }
         LayoutParams tabSpace = new LayoutParams(-1, -2);
         tabSpace.setMargins(dp(16), 0, dp(16), dp(10));

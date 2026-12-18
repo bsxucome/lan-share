@@ -3,8 +3,8 @@ const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs");
 const fsp = require("node:fs/promises");
-const { randomBytes } = require("node:crypto");
-const { execFile } = require("node:child_process");
+const { randomBytes, createHash } = require("node:crypto");
+const { execFile, spawn } = require("node:child_process");
 const { promisify } = require("node:util");
 const { pipeline } = require("node:stream/promises");
 const sea = require("node:sea");
@@ -12,6 +12,12 @@ const sea = require("node:sea");
 const exec = promisify(execFile);
 const headless = process.argv.includes("--headless");
 const launchBrowser = !headless && !process.argv.includes("--no-open");
+const desktopWindow = launchBrowser && process.platform === "win32" && sea.isSea();
+const appVersion = sea.isSea() ? JSON.parse(Buffer.from(sea.getAsset("package.json")).toString()).version : require("./package.json").version;
+const releaseApi = "https://api.github.com/repos/bsxucome/lan-share/releases/latest";
+const releaseBase = "https://github.com/bsxucome/lan-share/releases/download/";
+let updating = false;
+let closeDesktopWindow;
 const inbox = path.join(process.env.LAN_SHARE_INBOX || path.join(os.homedir(), "Downloads"), "局域网分享");
 const chunkSize = 4 * 1024 * 1024;
 const adminKey = randomBytes(32).toString("hex");
@@ -162,6 +168,8 @@ function state(active, admin) {
     files: files.map(fileView),
     inbox: admin ? inbox : undefined,
     addresses: admin ? interfaces() : undefined,
+    version: admin ? appVersion : undefined,
+    canUpdate: admin ? desktopWindow : undefined,
   };
 }
 
@@ -170,6 +178,7 @@ function stillActive(active) {
 }
 
 async function beginShare(address) {
+  if (updating) throw new RequestError(409, "正在安装更新，请稍候");
   if (session || changingSession) throw new RequestError(409, "已有分享开启");
   const adapter = interfaces().find(item => item.address === address);
   if (!adapter) throw new RequestError(400, "请选择可用的局域网地址");
@@ -239,6 +248,92 @@ async function runWindowsHelper(args, timeout) {
     return await exec(picker,args,{windowsHide:false,maxBuffer:1024 * 1024,timeout});
   } finally {
     await fsp.rm(temporary,{recursive:true,force:true,maxRetries:2}).catch(() => {});
+  }
+}
+
+async function runDesktopWindow(url) {
+  const temporary = await fsp.mkdtemp(path.join(os.tmpdir(), "LanShareDesktop-"));
+  const files = ["LanShareDesktop.exe", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll"];
+  try {
+    await Promise.all(files.map(name => fsp.writeFile(path.join(temporary, name), Buffer.from(sea.getAsset(name)), {flag: "wx"})));
+    await new Promise((resolve, reject) => {
+      const window = spawn(path.join(temporary, files[0]), [], {stdio: ["pipe", "ignore", "ignore"]});
+      window.once("error", reject);
+      window.once("close", code => code === 0 ? resolve() : reject(new Error("Desktop window exited: " + code)));
+      window.stdin.on("error", () => {});
+      closeDesktopWindow = () => window.stdin.end();
+      window.stdin.write(url + "\n");
+    });
+  } finally {
+    closeDesktopWindow = undefined;
+    await fsp.rm(temporary, {recursive: true, force: true, maxRetries: 3}).catch(() => {});
+  }
+}
+
+function versions(value) {
+  if (!/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(value)) throw new Error("版本格式无效");
+  return value.split(".").reduce((number, part) => number * 1000 + Number(part), 0);
+}
+
+async function checkUpdate() {
+  try {
+    const response = await fetch(releaseApi, {headers: {Accept: "application/vnd.github+json", "User-Agent": "LanShare"}, signal: AbortSignal.timeout(12000)});
+    if (!response.ok) throw new Error("GitHub " + response.status);
+    const release = await response.json();
+    const latest = String(release.tag_name).replace(/^v/, "");
+    if (release.draft || release.prerelease || versions(latest) <= versions(appVersion)) return {current: appVersion, latest: appVersion};
+    const name = `LanShare-Windows-x64-Setup-v${latest}.exe`;
+    const url = releaseBase + "v" + latest + "/" + name;
+    const asset = release.assets.find(item => item.name === name && item.browser_download_url === url &&
+      /^sha256:[0-9a-f]{64}$/i.test(item.digest) && Number.isSafeInteger(item.size) && item.size > 0 && item.size <= 150 * 1024 ** 2);
+    if (!asset) throw new Error("新版安装包或校验值尚未发布");
+    return {current: appVersion, latest, name, url, size: asset.size, digest: asset.digest.toLowerCase()};
+  } catch (error) {
+    throw new RequestError(503, "无法检查更新，请确认网络连接后重试");
+  }
+}
+
+async function installUpdate(expected) {
+  if (!desktopWindow) throw new RequestError(409, "请在 Windows 应用窗口中安装更新");
+  if (session || changingSession) throw new RequestError(409, "请先结束分享再更新");
+  if (updating) throw new RequestError(409, "正在下载更新");
+  updating = true;
+  let temporary;
+  let launched = false;
+  try {
+    const release = await checkUpdate();
+    if (!release.url || release.latest !== expected) throw new RequestError(409, "版本已变化，请重新检查更新");
+    temporary = await fsp.mkdtemp(path.join(os.tmpdir(), "LanShareUpdate-"));
+    const file = path.join(temporary, release.name);
+    const response = await fetch(release.url, {signal: AbortSignal.timeout(180000)});
+    if (!response.ok || !response.url.startsWith("https://")) throw new Error("下载安装包失败");
+    const hash = createHash("sha256");
+    let size = 0;
+    await pipeline(response.body, async function* (source) {
+      for await (const chunk of source) {
+        size += chunk.length;
+        if (size > release.size) throw new Error("安装包大小不匹配");
+        hash.update(chunk);
+        yield chunk;
+      }
+    }, fs.createWriteStream(file, {flags: "wx"}));
+    if (size !== release.size || "sha256:" + hash.digest("hex") !== release.digest) throw new Error("校验失败");
+    const helper = path.join(temporary, "LanSharePicker.exe");
+    await fsp.writeFile(helper, Buffer.from(sea.getAsset("LanSharePicker.exe")), {flag: "wx"});
+    await new Promise((resolve, reject) => {
+      const child = spawn(helper, ["--update", String(process.pid), file, release.latest], {detached: true, stdio: "ignore", windowsHide: true});
+      child.once("error", reject);
+      child.once("spawn", () => {child.unref(); resolve();});
+    });
+    launched = true;
+  } catch (error) {
+    if (error instanceof RequestError) throw error;
+    throw new RequestError(503, "更新下载或校验失败，请重试");
+  } finally {
+    if (!launched) {
+      if (temporary) await fsp.rm(temporary, {recursive: true, force: true}).catch(() => {});
+      updating = false;
+    }
   }
 }
 
@@ -453,6 +548,13 @@ async function download(active, file, req, res) {
 
 async function api(active, admin, route, req, res) {
   const method = req.method;
+  if (admin && route === "/update/check" && method === "GET") return json(res, 200, await checkUpdate());
+  if (admin && route === "/update/install" && method === "POST") {
+    const {version} = await readJson(req);
+    await installUpdate(version);
+    res.once("finish", () => { if (closeDesktopWindow) closeDesktopWindow(); });
+    return json(res, 200, {installing: true});
+  }
   if (route === "/state" && method === "GET") return json(res, 200, state(active, admin));
   if (admin && route === "/start" && method === "POST") {
     await beginShare((await readJson(req))?.address);
@@ -542,20 +644,27 @@ async function main() {
   });
   await bind(control, 0, "127.0.0.1");
   const url = `http://127.0.0.1:${control.address().port}/#${adminKey}`;
+  let stopping = false;
+  async function shutdown() {
+    if (stopping) return;
+    stopping = true;
+    control.close();
+    control.closeAllConnections();
+    try { await endShare(); }
+    finally { process.exit(0); }
+  }
+  for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, shutdown);
+  if (desktopWindow) {
+    try { await runDesktopWindow(url); }
+    finally { await shutdown(); }
+    return;
+  }
   console.log(url);
   console.log("局域网分享正在运行。关闭此窗口将结束分享。");
   if (launchBrowser) {
-    const launcher = require("node:child_process").spawn("rundll32.exe", ["url.dll,FileProtocolHandler", url], {stdio: "ignore", detached: true, windowsHide: true});
+    const launcher = spawn("rundll32.exe", ["url.dll,FileProtocolHandler", url], {stdio: "ignore", detached: true, windowsHide: true});
     launcher.on("error", () => console.error("请在浏览器中打开上面的本机地址。"));
     launcher.unref();
-  }
-  for (const signal of ["SIGINT", "SIGTERM"]) {
-    process.once(signal, async () => {
-      control.close();
-      control.closeAllConnections();
-      try { await endShare(); }
-      finally { process.exit(0); }
-    });
   }
 }
 

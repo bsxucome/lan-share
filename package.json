@@ -1,10 +1,11 @@
 {
   "name": "lan-share-local",
-  "version": "1.4.0",
+  "version": "1.4.3",
   "private": true,
   "scripts": {
     "start": "node server.cjs",
-    "build:windows": "node build-windows.cjs"
+    "build:windows": "node build-windows.cjs",
+    "build:windows:installer": "node build-windows-installer.cjs"
   },
   "engines": {
     "node": ">=24"

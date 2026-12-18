@@ -68,6 +68,8 @@
   let signature = "";
   let noticeTime;
   let dragDepth = 0;
+  let availableUpdate = null;
+  let checkingUpdate = false;
   host.classList.toggle("mobile", mobile);
 
   function randomKey() {
@@ -96,7 +98,7 @@
         timeout = setTimeout(() => {
           if (controller) controller.abort();
           reject(new Error("连接超时"));
-        }, route === "/pick" ? 900000 : 18000);
+        }, route === "/pick" ? 900000 : route === "/update/install" ? 240000 : 18000);
       });
       const request = fetch(prefix + "/api" + route, {method,headers,body:payload,cache:"no-store",
         signal:controller ? controller.signal : undefined});
@@ -232,7 +234,7 @@
     else if (networkDown) panel = '<p class="empty">本机程序已断开，正在重连…</p>' + panel;
     else if (!receivedState) panel = '<p class="empty">正在连接…</p>';
     return `<header class="chrome"><div class="chrome-inner">${appTitle}
-      <div class="tools">${active ? button("结束分享","end",{type:"quiet",glyph:"end"}) : ""}</div></div></header>
+      <div class="tools">${current.canUpdate ? button(availableUpdate ? "有新版本" : "检查更新","update",{type:"quiet"}) : ""}${active ? button("结束分享","end",{type:"quiet",glyph:"end"}) : ""}</div></div></header>
       <div class="body">${panel}</div>`;
   }
 
@@ -289,7 +291,7 @@
 
   function render() {
     const next = JSON.stringify([receivedState, terminal, sessionEnded, networkDown, current.active, current.linked, current.url, current.peer,
-      current.addresses, qrOpen, tab, choosingNative, [...downloadClicks.keys()], [...nativeSentFiles],
+      current.addresses, current.canUpdate, availableUpdate?.latest, qrOpen, tab, choosingNative, [...downloadClicks.keys()], [...nativeSentFiles],
       current.files.map(({offset, ...file}) => file), [...jobByKey.values()].map(job => job.id)]);
     if (next !== signature) {
       const focused = document.activeElement;
@@ -436,7 +438,25 @@
 
   function dialogView(title, body, actions) {
     dialog.innerHTML = `<h2 id="modal-title">${title}</h2>${body}<menu>${actions}</menu>`;
-    dialog.showModal();
+    if (!dialog.open) dialog.showModal();
+  }
+
+  async function checkUpdate(manual) {
+    if (checkingUpdate) { if (manual) showNotice("正在检查更新，请稍候"); return; }
+    checkingUpdate = true;
+    if (manual) dialogView("检查更新", `<p>当前版本 v${safe(current.version || "")}</p><p>正在检查…</p>`, button("关闭","close"));
+    try {
+      const release = await api("/update/check");
+      availableUpdate = release.url ? release : null;
+      render();
+      if (!manual && (!availableUpdate || dialog.open || current.active)) return;
+      if (manual && !dialog.open) return;
+      if (availableUpdate) dialogView("发现新版本", `<p>v${safe(release.current)} → v${safe(release.latest)} · ${sizeText(release.size)}</p>${current.active ? "<p>请结束分享后更新。</p>" : ""}`,
+        button("稍后","close") + button("立即更新","install-update",{type:"primary",disabled:current.active}));
+      else dialogView("已是最新版本", `<p>v${safe(release.current)}</p>`, button("关闭","close"));
+    } catch (error) {
+      if (manual && dialog.open) dialogView("检查更新", `<p>${safe(error.message)}</p>`, button("关闭","close"));
+    } finally { checkingUpdate = false; }
   }
   function requestDownload(id) {
     if (terminal) return;
@@ -453,6 +473,14 @@
 
   async function handle(action, value) {
     switch (action) {
+      case "update":
+        return checkUpdate(true);
+      case "install-update":
+        if (!availableUpdate) return;
+        dialogView("正在更新", `<p>正在下载并校验安装包，完成后将自动重启应用。</p>`, "");
+        try { await api("/update/install","POST",{version:availableUpdate.latest}); }
+        catch (error) { dialogView("更新未完成",`<p>${safe(error.message)}</p>`,button("关闭","close")); }
+        return;
       case "refresh":
         return poll();
       case "start":
@@ -579,7 +607,7 @@
     dragDepth = 0;
     void enqueue([...event.dataTransfer.files]).catch(error => showNotice(error.message));
   });
-  void poll();
+  void poll().then(() => { if (!mobile && current.canUpdate) void checkUpdate(false); });
   setInterval(() => { void poll(); }, 800);
   if (mobile) document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") void poll();

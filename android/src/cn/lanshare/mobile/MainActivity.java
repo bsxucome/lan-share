@@ -142,6 +142,8 @@ public final class MainActivity extends Activity {
     private PhoneShareServer hosted;
     private PhoneShareServer retiredHost;
     private PhoneHostView hostView;
+    private View homeRoot;
+    private AppUpdater updater;
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -149,7 +151,9 @@ public final class MainActivity extends Activity {
         int barFlags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
         if (Build.VERSION.SDK_INT >= 26) barFlags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
         getWindow().getDecorView().setSystemUiVisibility(barFlags);
+        updater = new AppUpdater(this, () -> homeRoot != null && homeRoot.isShown() && hosted == null && !startingHost);
         showHome();
+        updater.check(false);
     }
 
     private int dp(float value) {
@@ -303,13 +307,26 @@ public final class MainActivity extends Activity {
         downloads.setBackground(homeRipple(Color.TRANSPARENT, 10));
         LinearLayout.LayoutParams history = new LinearLayout.LayoutParams(-2, -2);
         history.gravity = Gravity.CENTER_HORIZONTAL;
-        form.addView(downloads, history);
+        LinearLayout footer = new LinearLayout(this);
+        footer.setGravity(Gravity.CENTER);
+        footer.addView(downloads, new LinearLayout.LayoutParams(-2, -2));
+        Button updates = button("检查更新", false, view -> {
+            if (hosted != null || startingHost) toast("请先结束分享再更新");
+            else updater.check(true);
+        });
+        updates.setTextColor(HOME_MUTED);
+        updates.setTextSize(13);
+        updates.setStateListAnimator(null);
+        updates.setBackground(homeRipple(Color.TRANSPARENT, 10));
+        footer.addView(updates, new LinearLayout.LayoutParams(-2, -2));
+        form.addView(footer, history);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.addView(form, new ScrollView.LayoutParams(-1, -2));
         screen.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         screen.setFocusableInTouchMode(true);
+        homeRoot = screen;
         setContentView(screen);
         screen.requestFocus();
     }
@@ -1135,6 +1152,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request,result,data);
+        if (request == AppUpdater.INSTALL_PERMISSION) { updater.permissionResult(); return; }
         if (request != HOST_FILE_REQUEST && (request != FILE_REQUEST || chooser == null)) return;
         List<Uri> files = new ArrayList<>();
         if (result == RESULT_OK && data != null) {
@@ -1190,6 +1208,7 @@ public final class MainActivity extends Activity {
         else super.onBackPressed();
     }
     @Override protected void onDestroy() {
+        if (updater != null) updater.close();
         closeCamera();
         closeWeb();
         if (hosted != null) { hosted.stopAcceptingTransfers(); connectorClose(hosted); }

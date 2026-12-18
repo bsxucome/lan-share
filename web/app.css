@@ -231,10 +231,11 @@ dialog menu > button + button { margin-left: 8px; }
   position: fixed; bottom: 16px; left: 16px; right: 16px; width: fit-content; max-width: calc(100% - 32px);
   margin: auto; border-radius: 11px; padding: 9px 13px; color: var(--on-accent); background: var(--accent); z-index: 2; font-size: .875rem;
 }
-@media (hover: hover) {
-  button:not(:disabled):hover { filter: brightness(.94); }
-  .quiet:not(:disabled):hover { background: var(--tint); }
+@media (hover: hover) and (pointer: fine) {
+  #app:not(.mobile) button:not(:disabled):hover, dialog button:not(:disabled):hover { filter: brightness(.94); }
+  #app:not(.mobile) .quiet:not(:disabled):hover, dialog .quiet:not(:disabled):hover { background: var(--tint); }
 }
+.mobile .quiet:not(:disabled):active { background: var(--tint); }
 @media (prefers-reduced-motion: no-preference) {
   button { transition: filter 120ms ease-out, background-color 120ms ease-out, transform 150ms ease-out; }
   button:not(:disabled):active { transform: scale(.96); }

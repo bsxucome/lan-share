@@ -26,6 +26,7 @@ internal static class ChooseFiles
     {
         try
         {
+            if (args.Length == 4 && args[0] == "--update") return InstallUpdate(args);
             if (args.Length == 2)
             {
                 if (args[0] == "--folder")
@@ -103,6 +104,40 @@ internal static class ChooseFiles
             Console.Error.WriteLine(error.Message);
             return 1;
         }
+    }
+
+    private static int InstallUpdate(string[] args)
+    {
+        string installer = args[2];
+        string installed = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Programs", "LanShare", "LanShare.exe");
+        try
+        {
+            int pid = Int32.Parse(args[1]);
+            try
+            {
+                using (Process parent = Process.GetProcessById(pid))
+                    if (!parent.WaitForExit(30000)) throw new IOException("程序尚未关闭");
+            }
+            catch (ArgumentException) { }
+            using (Process setup = Process.Start(new ProcessStartInfo(installer,
+                "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART") { UseShellExecute = false, CreateNoWindow = true }))
+            {
+                setup.WaitForExit();
+                if (setup.ExitCode != 0) throw new IOException("安装程序返回 " + setup.ExitCode);
+            }
+            if (!File.Exists(installed) || FileVersionInfo.GetVersionInfo(installed).ProductVersion != args[3])
+                throw new IOException("安装版本验证失败");
+            Process.Start(new ProcessStartInfo(installed) { UseShellExecute = true });
+            return 0;
+        }
+        catch (Exception error)
+        {
+            MessageBox.Show("更新未完成。" + error.Message, "局域网分享", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (File.Exists(installed)) Process.Start(new ProcessStartInfo(installed) { UseShellExecute = true });
+            return 1;
+        }
+        finally { try { File.Delete(installer); } catch (IOException) { } }
     }
 
     private static void RevealFile(string path)

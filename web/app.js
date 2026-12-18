@@ -20,6 +20,8 @@
     code:'<path d="M3 3h6v6H3zm12 0h6v6h-6zM3 15h6v6H3zm12 0h2v2h-2zm4 4h2v2h-2z"/>',
     phone:'<rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 17h2"/>',
     monitor:'<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/>',
+    devices:'<rect x="2" y="4" width="14" height="10" rx="1.5"/><path d="M6 18h6m-3-4v4"/><rect x="18" y="9" width="4" height="9" rx="1"/><path d="M19.5 16h1"/>',
+    ethernet:'<rect x="4" y="5" width="16" height="12" rx="2"/><path d="M8 5v4m4-4v4m4-4v4M12 17v4m-4 0h8"/>',
     chevron:'<path d="m9 6 6 6-6 6"/>',
     down:'<path d="m6 9 6 6 6-6"/>',
     wifi:'<path d="M3 8a15 15 0 0 1 18 0M6 12a10 10 0 0 1 12 0m-9 4a5 5 0 0 1 6 0m-3 4h.01"/>',
@@ -235,12 +237,17 @@
     return wifi ? "Wi-Fi" + (wifi[1] ? " " + wifi[1] : "") : label;
   }
 
+  function networkGlyph(name) {
+    return /^Wi-Fi(?: \d+)?$/.test(name) ? "wifi" : "ethernet";
+  }
+
   function syncNetworkPicker(selector) {
     const selected = selector?.selectedOptions[0];
     if (!selected) return;
     const field = selector.closest(".network-picker");
     field.querySelector(".network-name").textContent = selected.dataset.name;
     field.querySelector(".network-address").textContent = selected.value;
+    field.querySelector(".network-symbol").innerHTML = icon(networkGlyph(selected.dataset.name));
   }
 
   function messageTab() {
@@ -376,17 +383,21 @@
     const {active, linked, url, addresses, files} = current;
     let panel;
     if (!active) {
-      const options = addresses.map(entry => `<option value="${safe(entry.address)}" data-name="${safe(networkName(entry.label))}">${safe(networkName(entry.label))} · ${safe(entry.address)}</option>`).join("");
-      panel = `<section class="intro">
-        ${tile("qr")}<h2>开启局域网分享</h2>
+      const networks = addresses.map(entry => ({...entry, name:networkName(entry.label)}))
+        .sort((a,b) => Number(networkGlyph(b.name) === "wifi") - Number(networkGlyph(a.name) === "wifi"));
+      const options = networks.map(entry => `<option value="${safe(entry.address)}" data-name="${safe(entry.name)}">${safe(entry.name)} · ${safe(entry.address)}</option>`).join("");
+      panel = `<section class="intro" aria-labelledby="start-heading">
+        <div class="intro-heading">${tile("devices")}<div><h2 id="start-heading">连接设备</h2><p>开启分享后，其他设备扫码加入</p></div></div>
         ${options ? `<div class="network-choices">
+          <p class="network-label" aria-hidden="true">当前网络</p>
           <label class="network-picker">
-            <span class="network-info" aria-hidden="true"><span class="network-name">${safe(networkName(addresses[0].label))}</span><span class="network-address">${safe(addresses[0].address)}</span></span>
-            <svg class="network-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5.5 8 4.5 4.5L14.5 8"/></svg>
+            <span class="network-symbol" aria-hidden="true">${icon(networkGlyph(networks[0].name))}</span>
+            <span class="network-info" aria-hidden="true"><span class="network-name">${safe(networks[0].name)}</span><span class="network-address">${safe(networks[0].address)}</span></span>
+            <span class="network-switch" aria-hidden="true">切换${icon("down")}</span>
             <select aria-label="局域网地址" id="adapter">${options}</select>
           </label>
           ${button("开启分享","start",{type:"primary"})}
-        </div>` : `<p>连接 Wi-Fi 或有线网络后重试。</p>${button("刷新","refresh")}`}
+        </div>` : `<div class="network-choices"><p class="network-unavailable">连接 Wi-Fi 或有线网络后重试。</p>${button("刷新","refresh",{type:"primary"})}</div>`}
       </section>`;
     } else {
       const expanded = qrOpen ?? !linked;
@@ -423,7 +434,7 @@
     else if (!receivedState) panel = '<p class="empty">正在连接…</p>';
     return `<header class="chrome"><div class="chrome-inner">${appTitle}
       <div class="tools">${button("设置","settings",{type:"quiet",glyph:"settings"})}${current.canUpdate ? button(availableUpdate ? "有新版本" : "检查更新","update",{type:"quiet",glyph:"update"}) : ""}${active ? button("结束分享","end",{type:"quiet",glyph:"end"}) : ""}</div></div></header>
-      <div class="body">${panel}</div>`;
+      <div class="body${receivedState && !terminal && !networkDown && !active ? " start-body" : ""}">${panel}</div>`;
   }
 
   function mobileView() {

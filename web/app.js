@@ -236,24 +236,27 @@
     } else {
       const expanded = !linked || qrOpen;
       panel = `<div class="workspace">
-        <aside class="pair" aria-label="手机连接">
-          <div class="device-line"><h2>${linked ? "安卓手机" : "手机连接"}</h2>
-            <span class="device-status">${linked ? "已连接" : "待扫码"}</span></div>
-          ${linked ? button("连接码","qr",{type:"pair-toggle",glyph:"code",trailing:"chevron",expanded}) :
-            `<div class="pair-toggle">${icon("code")}连接码</div>`}
-          <div class="qr-box" id="qr-box"${expanded ? "" : " hidden"}>
-            ${expanded ? qr(url) + button("连接地址","address",{type:"pair-address",glyph:"copy"}) : ""}
-          </div>
-        </aside>
-        <section class="transfer-board" aria-labelledby="transfer-heading">
-          <div class="section-head"><h2 id="transfer-heading">文件传输</h2>
+        <div class="workspace-side">
+          <aside class="pair" aria-label="手机连接">
+            <div class="device-line"><h2>${linked ? "安卓手机" : "手机连接"}</h2>
+              <span class="device-status">${linked ? "已连接" : "待扫码"}</span></div>
+            ${linked ? button("连接码","qr",{type:"pair-toggle",glyph:"code",trailing:"chevron",expanded}) :
+              `<div class="pair-toggle">${icon("code")}连接码</div>`}
+            <div class="qr-box" id="qr-box"${expanded ? "" : " hidden"}>
+              ${expanded ? qr(url) + button("连接地址","address",{type:"pair-address",glyph:"copy"}) : ""}
+            </div>
+          </aside>
+          <section class="send-card" aria-labelledby="transfer-heading">
+            <h2 id="transfer-heading">文件传输</h2>
+            <div class="drop">
+              <span class="drop-label">${icon("upload")}拖入文件</span>
+              ${button(choosingNative ? "正在选择…" : "发送文件","choose",{type:"primary",disabled:choosingNative})}
+            </div>
+          </section>
+        </div>
+        <section class="transfer-board" aria-labelledby="history-heading">
+          <div class="section-head"><h2 id="history-heading">传输记录</h2>
             ${button("接收目录","folder",{type:"quiet",glyph:"folder",iconOnly:true})}</div>
-          <div class="drop" aria-label="发送到手机，支持拖入文件">
-            ${tile("upload")}
-            <strong class="drop-label">拖入文件</strong>
-            ${button(choosingNative ? "正在选择…" : "发送文件","choose",{type:"primary",disabled:choosingNative})}
-          </div>
-          <div class="section-head history-head"><h3>传输记录</h3></div>
           ${historyGroup("receive","接收",files.filter(file => file.kind === "in"))}
           ${historyGroup("send","发送",files.filter(file => file.kind !== "in"))}
         </section>

@@ -240,10 +240,13 @@
           <aside class="pair" aria-label="手机连接">
             <div class="device-line"><h2>${linked ? "安卓手机" : "手机连接"}</h2>
               <span class="device-status">${linked ? "已连接" : "待扫码"}</span></div>
-            ${linked ? button("连接码","qr",{type:"pair-toggle",glyph:"code",trailing:"chevron",expanded}) :
-              `<div class="pair-toggle">${icon("code")}连接码</div>`}
+            <div class="pair-controls">
+              ${linked ? button("连接码","qr",{type:"pair-toggle",glyph:"code",trailing:"chevron",expanded}) :
+                `<span class="pair-toggle">${icon("code")}连接码</span>`}
+              ${expanded ? button("连接地址","address",{type:"pair-address",glyph:"copy"}) : ""}
+            </div>
             <div class="qr-box" id="qr-box"${expanded ? "" : " hidden"}>
-              ${expanded ? qr(url) + button("连接地址","address",{type:"pair-address",glyph:"copy"}) : ""}
+              ${expanded ? qr(url) : ""}
             </div>
           </aside>
           <section class="send-card" aria-labelledby="transfer-heading">

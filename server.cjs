@@ -18,6 +18,7 @@ const releaseApi = "https://api.github.com/repos/bsxucome/lan-share/releases/lat
 const releaseBase = "https://github.com/bsxucome/lan-share/releases/download/";
 let updating = false;
 let closeDesktopWindow;
+let desktopWindowPid;
 const inbox = path.join(process.env.LAN_SHARE_INBOX || path.join(os.homedir(), "Downloads"), "局域网分享");
 const settingsDirectory = process.env.LAN_SHARE_SETTINGS_DIR || path.join(process.env.LOCALAPPDATA || os.homedir(), "LanShare");
 const settingsFile = path.join(settingsDirectory, "settings.json");
@@ -370,6 +371,7 @@ async function runDesktopWindow(url) {
     await Promise.all(files.map(name => fsp.writeFile(path.join(temporary, name), Buffer.from(sea.getAsset(name)), {flag: "wx"})));
     await new Promise((resolve, reject) => {
       const window = spawn(path.join(temporary, files[0]), [], {stdio: ["pipe", "ignore", "ignore"]});
+      desktopWindowPid = window.pid;
       window.once("error", reject);
       window.once("close", code => code === 0 ? resolve() : reject(new Error("Desktop window exited: " + code)));
       window.stdin.on("error", () => {});
@@ -378,6 +380,7 @@ async function runDesktopWindow(url) {
     });
   } finally {
     closeDesktopWindow = undefined;
+    desktopWindowPid = undefined;
     await fsp.rm(temporary, {recursive: true, force: true, maxRetries: 3}).catch(() => {});
   }
 }
@@ -452,7 +455,7 @@ async function installUpdate(expected) {
 async function pickFiles() {
   if (!sea.isSea()) throw new RequestError(503, "可将文件拖入发送区");
   try {
-    const {stdout} = await runWindowsHelper([],600000);
+    const {stdout} = await runWindowsHelper(desktopWindowPid ? ["--pick", String(desktopWindowPid)] : [],600000);
     const selected = JSON.parse(stdout.trim());
     if (!Array.isArray(selected) || selected.some(filename => typeof filename !== "string")) {
       throw new Error("Invalid picker response");

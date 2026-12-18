@@ -1,6 +1,5 @@
 using System;
 using System.Diagnostics;
-using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -10,6 +9,12 @@ using Microsoft.Win32;
 
 internal static class ChooseFiles
 {
+    private sealed class DialogOwner : IWin32Window
+    {
+        public IntPtr Handle { get; private set; }
+        public DialogOwner(IntPtr handle) { Handle = handle; }
+    }
+
     [DllImport("ole32.dll")]
     private static extern int CoInitializeEx(IntPtr reserved, uint mode);
 
@@ -21,6 +26,9 @@ internal static class ChooseFiles
 
     [DllImport("shell32.dll")]
     private static extern int SHOpenFolderAndSelectItems(IntPtr item, uint count, IntPtr items, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(IntPtr handle);
 
     [STAThread]
     private static int Main(string[] args)
@@ -42,57 +50,22 @@ internal static class ChooseFiles
                     return 0;
                 }
             }
-            if (args.Length != 0) throw new ArgumentException("Unsupported shell action");
+            if (args.Length != 0 && !(args.Length == 2 && args[0] == "--pick"))
+                throw new ArgumentException("Unsupported shell action");
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            using (var owner = new Form())
             using (var picker = new OpenFileDialog())
             {
-                owner.Text = "局域网分享 · 从磁盘选择";
-                owner.FormBorderStyle = FormBorderStyle.FixedDialog;
-                owner.ShowInTaskbar = true;
-                owner.StartPosition = FormStartPosition.CenterScreen;
-                owner.ClientSize = new Size(380, 85);
-                owner.MinimizeBox = false;
-                owner.MaximizeBox = false;
-                owner.TopMost = true;
-                owner.Controls.Add(new Label
-                {
-                    Text = "请选择要发送的文件",
-                    TextAlign = ContentAlignment.MiddleCenter,
-                    Dock = DockStyle.Fill
-                });
-
                 picker.Title = "局域网分享 · 选择文件";
                 picker.Filter = "所有文件 (*.*)|*.*";
                 picker.Multiselect = true;
                 picker.CheckFileExists = true;
                 picker.RestoreDirectory = true;
 
-                string[] files = new string[0];
-                Exception dialogError = null;
-                owner.Shown += delegate
-                {
-                    owner.BeginInvoke(new Action(delegate
-                    {
-                        try
-                        {
-                            owner.Activate();
-                            if (picker.ShowDialog(owner) == DialogResult.OK) files = picker.FileNames;
-                        }
-                        catch (Exception error)
-                        {
-                            dialogError = error;
-                        }
-                        finally
-                        {
-                            owner.Close();
-                        }
-                    }));
-                };
-                Application.Run(owner);
-                if (dialogError != null) throw dialogError;
+                DialogOwner owner = args.Length == 2 ? FindDialogOwner(args[1]) : null;
+                DialogResult result = owner == null ? picker.ShowDialog() : picker.ShowDialog(owner);
+                string[] files = result == DialogResult.OK ? picker.FileNames : new string[0];
                 using (var output = new StreamWriter(Console.OpenStandardOutput(),new UTF8Encoding(false)))
                 {
                     output.WriteLine(new JavaScriptSerializer().Serialize(files));
@@ -105,6 +78,22 @@ internal static class ChooseFiles
             Console.Error.WriteLine(error.Message);
             return 1;
         }
+    }
+
+    private static DialogOwner FindDialogOwner(string processId)
+    {
+        int pid;
+        if (!Int32.TryParse(processId, out pid) || pid <= 0) return null;
+        try
+        {
+            using (Process desktop = Process.GetProcessById(pid))
+            {
+                IntPtr handle = desktop.MainWindowHandle;
+                return handle != IntPtr.Zero && IsWindow(handle) ? new DialogOwner(handle) : null;
+            }
+        }
+        catch (ArgumentException) { return null; }
+        catch (InvalidOperationException) { return null; }
     }
 
     private static int InstallUpdate(string[] args)

@@ -1,6 +1,7 @@
 package cn.lanshare.mobile;
 
 import android.Manifest;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.DownloadManager;
 import android.content.ActivityNotFoundException;
@@ -13,9 +14,11 @@ import android.content.res.ColorStateList;
 import android.database.Cursor;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
+import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Drawable;
@@ -47,6 +50,7 @@ import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.animation.LinearInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
@@ -1014,6 +1018,45 @@ public final class MainActivity extends Activity {
         preview.addView(surface, new FrameLayout.LayoutParams(-1, -1));
         preview.addView(new View(this) {
             private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private float scanProgress = .5f;
+            private final ValueAnimator sweep = ValueAnimator.ofFloat(0f, 1f);
+            {
+                sweep.setDuration(2400);
+                sweep.setInterpolator(new LinearInterpolator());
+                sweep.setRepeatCount(ValueAnimator.INFINITE);
+                sweep.addUpdateListener(animation -> {
+                    scanProgress = (float) animation.getAnimatedValue();
+                    invalidate();
+                });
+            }
+
+            private void updateSweep() {
+                boolean visible = isAttachedToWindow() && getWindowVisibility() == VISIBLE && scanning;
+                boolean motion = Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled();
+                if (visible && motion) {
+                    if (!sweep.isStarted()) sweep.start();
+                } else {
+                    sweep.cancel();
+                    scanProgress = .5f;
+                    invalidate();
+                }
+            }
+
+            @Override protected void onAttachedToWindow() {
+                super.onAttachedToWindow();
+                updateSweep();
+            }
+
+            @Override protected void onWindowVisibilityChanged(int visibility) {
+                super.onWindowVisibilityChanged(visibility);
+                if (sweep != null) updateSweep();
+            }
+
+            @Override protected void onDetachedFromWindow() {
+                sweep.cancel();
+                super.onDetachedFromWindow();
+            }
+
             @Override protected void onDraw(Canvas canvas) {
                 float edge = Math.min(getWidth(), getHeight()) * 0.65f;
                 float x = (getWidth() - edge) / 2;
@@ -1041,6 +1084,21 @@ public final class MainActivity extends Activity {
                     canvas.drawPath(corner, paint);
                     canvas.restore();
                 }
+                float inset = dp(11);
+                float lineY = y + inset + (edge - 2 * inset) * scanProgress;
+                float opacity = Math.min(1f, Math.min(scanProgress, 1f - scanProgress) * 8f);
+                canvas.save();
+                canvas.clipRect(x + inset, y + inset, x + edge - inset, y + edge - inset);
+                paint.setStyle(Paint.Style.FILL);
+                paint.setShader(new LinearGradient(0, lineY - dp(28), 0, lineY, 0x00afdafa,
+                        Color.argb((int) (52 * opacity), 175, 218, 250), Shader.TileMode.CLAMP));
+                canvas.drawRect(x + inset, lineY - dp(28), x + edge - inset, lineY, paint);
+                paint.setShader(null);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(dp(2));
+                paint.setColor(Color.argb((int) (235 * opacity), 175, 218, 250));
+                canvas.drawLine(x + inset, lineY, x + edge - inset, lineY, paint);
+                canvas.restore();
             }
         }, new FrameLayout.LayoutParams(-1, -1));
         TextView scannerTitle = text("扫一扫", 17, true);

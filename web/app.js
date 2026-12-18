@@ -19,6 +19,8 @@
     qr:'<path d="M3 9V4h5m8 0h5v5m0 6v5h-5m-8 0H3v-5M7 12h10"/>',
     code:'<path d="M3 3h6v6H3zm12 0h6v6h-6zM3 15h6v6H3zm12 0h2v2h-2zm4 4h2v2h-2z"/>',
     phone:'<rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 17h2"/>',
+    monitor:'<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/>',
+    chevron:'<path d="m9 6 6 6-6 6"/>',
     upload:'<path d="M12 16V4m-4 4 4-4 4 4M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>',
     tray:'<path d="M3 14h5l2 3h4l2-3h5m-18 0 3-7h12l3 7v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/>',
     end:'<path d="M10 17H5V7h5m5 2 3 3-3 3m-6-3h9"/>',
@@ -65,6 +67,7 @@
   let sessionEnded = false;
   let polling = false;
   let qrOpen = null;
+  let devicesOpen = false;
   let choosingNative = false;
   let uploadsRunning = 0;
   let tab = "receive";
@@ -81,6 +84,8 @@
   let unreadMessages = false;
   const nativeIdentity = navigator.userAgent.match(/LanShareDeviceId\/([a-f0-9]{24})\b/);
   const messageClient = nativeIdentity?.[1] || (/^[a-f0-9]{24}$/.test(browserKey) ? browserKey : clientKey);
+  const deviceKind = android ? "android-app" : /Android/i.test(navigator.userAgent) ? "android-web" : /iPhone|iPad|iPod/i.test(navigator.userAgent) ? "ios" : /Windows|Macintosh|Linux/i.test(navigator.userAgent) ? "computer" : "browser";
+  const deviceKinds = {"android-app":"安卓应用", "android-web":"安卓浏览器",ios:"iPhone / iPad",computer:"电脑浏览器",browser:"浏览器"};
   let messageNickname = "";
   try {
     const encoded = navigator.userAgent.match(/LanShareName\/([^\s]*)/);
@@ -274,6 +279,7 @@
     const key = state.active ? (mobile ? prefix : state.url) : "";
     if (key === textSession) return;
     textSession = key;
+    devicesOpen = false;
     messageList = [];
     messageDraft = "";
     messageAttempt = null;
@@ -349,6 +355,11 @@
     }
   }
 
+  function deviceList(devices) {
+    return `<section class="connected-devices" id="connected-devices" aria-label="已连接设备"${devicesOpen ? "" : " hidden"}>
+      ${devices.length ? devices.map(device => `<div class="connected-device"><span class="tile">${icon(device.kind === "computer" ? "monitor" : "phone")}</span><div><strong>${safe(device.name)}</strong><span class="device-details">${safe(deviceKinds[device.kind] || "浏览器")} · ${safe(device.ip)}</span></div></div>`).join("") : '<p class="device-list-empty">暂无连接设备</p>'}</section>`;
+  }
+
   function desktopView() {
     const {active, linked, url, addresses, files} = current;
     let panel;
@@ -367,14 +378,15 @@
       </section>`;
     } else {
       const expanded = qrOpen ?? !linked;
+      const devices = current.devices || [];
       panel = `<div class="workspace">
         <aside class="workspace-side" aria-label="连接与文件传输">
           <div class="pair">
-            <div class="device-line">${tile("phone")}<div><h2>${linked ? "安卓手机" : "手机连接"}</h2>
-              <span class="device-status${linked ? " linked" : ""}">${linked ? "已连接" : "待扫码"}</span></div>
-            </div>
+            <button type="button" class="device-line device-count" data-action="devices" data-value="" aria-expanded="${devicesOpen}" aria-controls="connected-devices">${tile("phone")}<span class="device-count-info"><strong>${devices.length} 台设备</strong>
+              <span class="device-status${devices.length ? " linked" : ""}">${devices.length ? "已连接" : "待扫码"}</span></span>${icon("chevron")}</button>
             ${button("连接码","qr",{type:"pair-toggle",glyph:"code",expanded})}
           </div>
+          ${deviceList(devices)}
           <section class="send-card" aria-labelledby="transfer-heading">
             <h2 id="transfer-heading">文件传输</h2>
             <div class="drop">
@@ -472,7 +484,7 @@
   }
 
   function render() {
-    const next = JSON.stringify([receivedState, terminal, sessionEnded, networkDown, current.active, current.linked, current.url, current.peer,
+    const next = JSON.stringify([receivedState, terminal, sessionEnded, networkDown, current.active, current.linked, current.url, current.peer, current.devices, devicesOpen,
       current.addresses, current.canUpdate, availableUpdate?.latest, qrOpen, tab, choosingNative, [...downloadClicks.keys()], [...nativeSentFiles],
       current.messageCount, messageList.map(message => message.id), unreadMessages, messageSending,
       current.files.map(({offset, ...file}) => file), [...jobByKey.values()].map(job => job.id)]);
@@ -537,7 +549,8 @@
     if (polling || terminal) return;
     polling = true;
     try {
-      const next = await api("/state");
+      const route = mobile ? "/state?" + new URLSearchParams({client:messageClient,kind:deviceKind,nickname:messageNickname}) : "/state";
+      const next = await api(route);
       if (current.linked !== next.linked || current.url !== next.url) qrOpen = null;
       current = next;
       receivedState = true;
@@ -756,6 +769,9 @@
       case "qr":
         qrOpen = !(qrOpen ?? !current.linked);
         return render();
+      case "devices":
+        devicesOpen = !devicesOpen;
+        return render();
       case "address":
         return dialogView("连接地址",`<p>手机和电脑需在同一局域网。</p><input id="copy-address" aria-label="连接地址" value="${safe(current.url)}" readonly>`,
           button("关闭","close") + button("复制","copy",{type:"primary",glyph:"copy"}));
@@ -825,6 +841,7 @@
         try { localStorage.setItem("lan-share-nickname",name); } catch (error) {}
         dialog.close();
         if (nativeIdentity) location.href = prefix + "/message-nickname#" + encodeURIComponent(name);
+        if (mobile) void poll();
         return;
       }
       case "copy-message":

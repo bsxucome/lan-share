@@ -189,18 +189,58 @@ function fileView(file) {
 
 function state(active, admin) {
   const files = active ? [...active.files.values()].reverse().filter(file => admin || file.kind !== "stage") : [];
+  const devices = admin && active && !active.closing ? onlineDevices(active) : [];
   return {
     active: Boolean(active),
     linked: Boolean(active && Date.now() - active.lastSeen < 10500),
     url: admin ? active?.url : undefined,
     files: files.map(fileView),
     messageCount: active && !active.closing ? active.messages.size : 0,
+    devices: admin ? devices : undefined,
     inbox: admin ? inbox : undefined,
     addresses: admin ? interfaces() : undefined,
     version: admin ? appVersion : undefined,
     canUpdate: admin ? desktopWindow : undefined,
     receiveMode: admin ? receiveMode : undefined,
   };
+}
+
+const deviceTimeout = 10500;
+const deviceKinds = new Set(["android-app", "android-web", "ios", "computer", "browser"]);
+
+function senderNumber(active, owner) {
+  if (!active.messageSenders.has(owner)) active.messageSenders.set(owner, owner === "host" ? 0 : active.nextMessageSender++);
+  return active.messageSenders.get(owner);
+}
+
+function validNickname(nickname) {
+  return typeof nickname === "string" && nickname.length <= 24 && !/[\x00-\x1f\x7f-\x9f]/.test(nickname);
+}
+
+function deviceName(sender, nickname) {
+  return nickname?.trim() || (sender === 0 ? "我的电脑" : `设备 ${String(sender).padStart(2,"0")}`);
+}
+
+function onlineDevices(active) {
+  const now = Date.now();
+  for (const [owner, device] of active.devices) {
+    if (now - device.lastSeen >= deviceTimeout) active.devices.delete(owner);
+  }
+  return [...active.devices.values()].sort((a,b) => a.sender-b.sender).map(({lastSeen,...device}) => device);
+}
+
+function recordDevice(active, req) {
+  const query = new URL(req.url, "http://localhost").searchParams;
+  const id = query.get("client");
+  if (!/^[a-f0-9]{24}$/.test(id || "")) return;
+  const owner = "client:" + id;
+  const sender = senderNumber(active, owner);
+  const nickname = query.get("nickname");
+  const kind = query.get("kind");
+  active.devices.set(owner, {
+    sender, name: deviceName(sender, validNickname(nickname) ? nickname : ""),
+    ip: req.socket.remoteAddress.replace(/^::ffff:/, ""), kind: deviceKinds.has(kind) ? kind : "browser", lastSeen: Date.now(),
+  });
 }
 
 function messageOwner(req, admin) {
@@ -228,12 +268,11 @@ async function sendMessage(active, req, admin, owner) {
     return messageView(existing, owner);
   }
   if (active.messages.size >= 1000) throw new RequestError(429, "本次分享的消息已满，请重新开启分享");
-  if (nickname !== undefined && (typeof nickname !== "string" || nickname.length > 24 || /[\x00-\x1f\x7f-\x9f]/.test(nickname))) {
+  if (nickname !== undefined && !validNickname(nickname)) {
     throw new RequestError(400, "设备昵称无效");
   }
-  if (!active.messageSenders.has(owner)) active.messageSenders.set(owner, admin ? 0 : active.nextMessageSender++);
-  const sender = active.messageSenders.get(owner);
-  const name = nickname?.trim() || (admin ? "我的电脑" : `设备 ${String(sender).padStart(2,"0")}`);
+  const sender = senderNumber(active, owner);
+  const name = deviceName(sender, nickname);
   const message = {id: randomBytes(16).toString("hex"), owner, sender, name, text,
     ip: admin ? active.adapter.address : req.socket.remoteAddress.replace(/^::ffff:/, "")};
   active.messages.set(key, message);
@@ -257,6 +296,7 @@ async function beginShare(address) {
     const active = {
       key: randomBytes(24).toString("hex"),
       adapter, temp, files: new Map(), uploads: new Map(), messages: new Map(), messageSenders: new Map(), nextMessageSender: 1,
+      devices: new Map(),
       pending: new Set(), lastSeen: 0, closing: false,
     };
     active.server = listener((req, res) => lanRequest(active, req, res));
@@ -285,6 +325,7 @@ async function endShare() {
     active.uploads.clear();
     active.messages.clear();
     active.messageSenders.clear();
+    active.devices.clear();
     return finalState;
   });
   try {
@@ -654,7 +695,10 @@ async function api(active, admin, route, req, res) {
     res.once("finish", () => { if (closeDesktopWindow) closeDesktopWindow(); });
     return json(res, 200, {installing: true});
   }
-  if (route === "/state" && method === "GET") return json(res, 200, state(active, admin));
+  if (route === "/state" && method === "GET") {
+    if (!admin && active && !active.closing) recordDevice(active, req);
+    return json(res, 200, state(active, admin));
+  }
   if (admin && route === "/start" && method === "POST") {
     await beginShare((await readJson(req))?.address);
     return json(res, 200, state(session, true));

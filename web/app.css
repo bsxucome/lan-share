@@ -91,6 +91,20 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
 .device-line { display: flex; align-items: center; gap: 9px; }
 .device-line .tile { width: 34px; height: 34px; border-radius: 9px; }
 .device-line h2 { font-size: .9375rem; font-weight: 650; line-height: 1.25; }
+.device-count { min-height: 38px; min-width: 0; padding: 0; border: 0; background: transparent; text-align: left; gap: 8px; }
+.device-count-info { min-width: 0; display: flex; flex-direction: column; align-items: flex-start; }
+.device-count-info strong { font-size: .9375rem; font-weight: 650; line-height: 1.25; }
+.device-count > .icon { width: 15px; height: 15px; margin: 0; color: var(--muted); }
+.device-count[aria-expanded="true"] > .icon { transform: rotate(90deg); }
+.connected-devices { padding: 2px 16px 6px; border-bottom: 1px solid var(--line); }
+.connected-device { min-width: 0; display: flex; align-items: center; gap: 9px; padding: 10px 0; }
+.connected-device + .connected-device { border-top: 1px solid var(--line); }
+.connected-device .tile { width: 32px; height: 32px; border-radius: 9px; }
+.connected-device .tile .icon { width: 16px; height: 16px; }
+.connected-device > div { min-width: 0; }
+.connected-device strong { display: block; font-size: .875rem; font-weight: 650; line-height: 1.35; overflow-wrap: anywhere; }
+.device-details { display: block; color: var(--muted); font-size: .75rem; line-height: 1.45; margin-top: 3px; overflow-wrap: anywhere; }
+.device-list-empty { color: var(--muted); font-size: .8125rem; padding: 12px 0; }
 .device-status { display: flex; align-items: center; gap: 5px; margin-top: 4px; color: var(--muted); font-size: .75rem; white-space: nowrap; }
 .device-status.linked { color: var(--success); }
 .device-status::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }

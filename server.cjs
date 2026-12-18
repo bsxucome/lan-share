@@ -433,7 +433,7 @@ async function installUpdate(expected) {
     const helper = path.join(temporary, "LanSharePicker.exe");
     await fsp.writeFile(helper, Buffer.from(sea.getAsset("LanSharePicker.exe")), {flag: "wx"});
     await new Promise((resolve, reject) => {
-      const child = spawn(helper, ["--update", String(process.pid), file, release.latest], {detached: true, stdio: "ignore", windowsHide: true});
+      const child = spawn(helper, ["--update", String(process.pid), file, release.latest, process.execPath], {detached: true, stdio: "ignore", windowsHide: true});
       child.once("error", reject);
       child.once("spawn", () => {child.unref(); resolve();});
     });

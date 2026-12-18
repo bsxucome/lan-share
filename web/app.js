@@ -521,14 +521,28 @@
         return dialogView("设置", `<fieldset class="receive-settings"><legend>接收方式</legend>
           <label class="receive-option"><span><strong>自动接收</strong><small>直接接收新文件</small></span><input type="radio" name="receive-mode" value="auto"${receiveMode === "auto" ? " checked" : ""}></label>
           <label class="receive-option"><span><strong>手动接收</strong><small>收到请求后，可选择接收或拒绝</small></span><input type="radio" name="receive-mode" value="manual"${receiveMode === "manual" ? " checked" : ""}></label>
-        </fieldset>`, button("取消","close") + button("保存","save-settings",{type:"primary"}));
+        </fieldset>`, '<span class="settings-feedback" role="status"></span>' + button("关闭","close") + button("保存","save-settings",{type:"primary"}));
       }
       case "save-settings": {
-        const selected = dialog.querySelector('input[name="receive-mode"]:checked');
+        const fields = dialog.querySelector(".receive-settings");
+        const feedback = dialog.querySelector(".settings-feedback");
+        const selected = fields?.querySelector('input[name="receive-mode"]:checked');
         if (!selected) return;
-        await api("/settings","POST",{receiveMode:selected.value});
-        dialog.close();
-        return showNotice("设置已保存");
+        feedback.textContent = "";
+        feedback.classList.remove("settings-error");
+        fields.disabled = true;
+        try {
+          await api("/settings","POST",{receiveMode:selected.value});
+          if (dialog.open && dialog.contains(feedback)) feedback.textContent = "设置已保存";
+        } catch (error) {
+          if (dialog.open && dialog.contains(feedback)) {
+            feedback.classList.add("settings-error");
+            feedback.textContent = error.message;
+          }
+        } finally {
+          fields.disabled = false;
+        }
+        return;
       }
       case "accept-incoming":
       case "reject-incoming":
@@ -638,6 +652,13 @@
   });
   host.addEventListener("change", event => {
     if (event.target.id === "adapter") syncNetworkPicker(event.target);
+  });
+  dialog.addEventListener("change", event => {
+    if (event.target.name === "receive-mode") {
+      const feedback = dialog.querySelector(".settings-feedback");
+      feedback.textContent = "";
+      feedback.classList.remove("settings-error");
+    }
   });
   picker.addEventListener("change", () => {
     const files = [...picker.files];

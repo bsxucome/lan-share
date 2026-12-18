@@ -249,6 +249,9 @@ dialog p { margin: 9px 0 13px; color: var(--muted); }
 dialog input { width: 100%; padding: 9px; border: 1px solid var(--line); border-radius: 9px; color: var(--ink); background: var(--tint); }
 dialog menu { display: flex; gap: 8px; justify-content: end; padding: 0; margin: 13px 0 0; }
 dialog menu > button + button { margin-left: 8px; }
+.settings-feedback { align-self: center; margin-inline-end: auto; color: var(--success); font-size: .8125rem; }
+.settings-feedback.settings-error { color: var(--warning); }
+dialog menu:has(.settings-feedback) { flex-wrap: wrap; }
 .receive-settings { border: 0; padding: 0; margin: 18px 0 0; min-width: 0; }
 .receive-settings legend { font-size: .875rem; color: var(--muted); margin-bottom: 10px; }
 .receive-option { display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 1px solid var(--line); border-radius: 11px; padding: 13px 14px; cursor: pointer; }

@@ -17,8 +17,10 @@ import android.text.InputFilter;
 import android.text.InputType;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
+import android.text.SpannableString;
 import android.text.TextWatcher;
 import android.text.style.ForegroundColorSpan;
+import android.text.style.ImageSpan;
 import android.text.style.StyleSpan;
 import android.text.format.Formatter;
 import android.view.Gravity;
@@ -65,6 +67,11 @@ final class PhoneHostView extends LinearLayout {
     private ScrollView messageScroll;
     private int largestHeight;
     private Button transfers;
+    private Button codeStatus;
+    private int displayedPeerCount = -1;
+    private PhoneSheet qrDeviceSheet;
+    private ScrollView qrDeviceScroll;
+    private String qrDeviceSignature = "";
     private Button connectionButton;
     private LinearLayout rows;
     private String rendered = "";
@@ -90,6 +97,7 @@ final class PhoneHostView extends LinearLayout {
 
     @Override protected void onDetachedFromWindow() {
         updates.removeCallbacks(tick);
+        if (qrDeviceSheet != null) qrDeviceSheet.dialog.dismiss();
         super.onDetachedFromWindow();
     }
 
@@ -114,12 +122,11 @@ final class PhoneHostView extends LinearLayout {
         }
         observedMessages = messages.size();
         if (!code && messaging) unreadMessages = false;
-        if (online && !joined) {
-            joined = true;
-            showTransfers();
-        }
+        if (online) joined = true;
         if (code) {
-            if (transfers != null) transfers.setVisibility(joined || !share.entries().isEmpty() ? VISIBLE : GONE);
+            List<PhoneShareServer.Peer> peers = share.connectedPeers();
+            updateCodeStatus(peers.size());
+            if (qrDeviceSheet != null) updateQrDeviceSheet(peers);
         } else {
             updateConnectionButton();
             updateRows();
@@ -183,6 +190,8 @@ final class PhoneHostView extends LinearLayout {
 
     private void showCode() {
         code = true;
+        messageScroll = null;
+        displayedPeerCount = -1;
         removeAllViews();
         addView(header("分享中"), new LayoutParams(-1, dp(54)));
         ScrollView scroll = new ScrollView(getContext());
@@ -190,12 +199,33 @@ final class PhoneHostView extends LinearLayout {
         LinearLayout body = new LinearLayout(getContext());
         body.setOrientation(VERTICAL);
         body.setGravity(Gravity.CENTER);
-        body.setPadding(dp(22), dp(10), dp(22), dp(10));
+        body.setPadding(dp(22), dp(8), dp(22), dp(15));
+
+        codeStatus = button("等待扫码", false, this::showQrDevices);
+        codeStatus.setTextSize(14);
+        codeStatus.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        codeStatus.setMinHeight(0);
+        codeStatus.setMinimumHeight(0);
+        codeStatus.setMinWidth(0);
+        codeStatus.setMinimumWidth(0);
+        codeStatus.setPadding(dp(13), 0, dp(13), 0);
+        LayoutParams statusSpace = new LayoutParams(-2, dp(39));
+        statusSpace.bottomMargin = dp(15);
+        body.addView(codeStatus, statusSpace);
+
+        LinearLayout card = new LinearLayout(getContext());
+        card.setOrientation(VERTICAL);
+        card.setBackground(block(Color.WHITE, 20, true));
+        card.setClipToOutline(true);
+        int cardWidth = Math.min(dp(290), getResources().getDisplayMetrics().widthPixels - dp(44));
+
+        LinearLayout qrArea = new LinearLayout(getContext());
+        qrArea.setGravity(Gravity.CENTER);
+        qrArea.setPadding(dp(15), dp(16), dp(15), dp(13));
         ImageView qr = new ImageView(getContext());
-        qr.setBackground(block(Color.WHITE, 17, true));
-        qr.setPadding(dp(7), dp(7), dp(7), dp(7));
+        qr.setScaleType(ImageView.ScaleType.FIT_CENTER);
         qr.setContentDescription("分享连接码");
-        int length = Math.min(dp(200), getResources().getDisplayMetrics().widthPixels - dp(44));
+        int length = Math.min(dp(245), cardWidth - dp(30));
         try {
             BitMatrix matrix = new QRCodeWriter().encode(share.url(), BarcodeFormat.QR_CODE, length, length);
             int width = matrix.getWidth(), height = matrix.getHeight();
@@ -205,41 +235,125 @@ final class PhoneHostView extends LinearLayout {
             }
             qr.setImageBitmap(Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888));
         } catch (WriterException ignored) {}
-        body.addView(qr, new LayoutParams(length, length));
-        TextView hint = label("用另一台设备扫码", 14, false);
-        hint.setTextColor(MUTED);
-        LayoutParams hintSpace = new LayoutParams(-2, -2);
-        hintSpace.topMargin = dp(13);
-        body.addView(hint, hintSpace);
-        TextView address = label(share.url(), 13, false);
-        address.setTextIsSelectable(true);
-        address.setVisibility(GONE);
-        address.setGravity(Gravity.CENTER);
-        Button copy = button("复制地址", false, () -> {
+        qrArea.addView(qr, new LayoutParams(length, length));
+        card.addView(qrArea, new LayoutParams(-1, -2));
+        View divider = new View(getContext());
+        divider.setBackgroundColor(RULE);
+        card.addView(divider, new LayoutParams(-1, dp(1)));
+        Button copy = button("复制连接地址", false, () -> {
             ClipboardManager clipboard = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
             clipboard.setPrimaryClip(ClipData.newPlainText("连接地址", share.url()));
+            if (android.os.Build.VERSION.SDK_INT < 33) Toast.makeText(getContext(), "连接地址已复制", Toast.LENGTH_SHORT).show();
         });
-        copy.setVisibility(GONE);
-        Button link = button("连接地址", false, () -> {
-            boolean show = address.getVisibility() != VISIBLE;
-            address.setVisibility(show ? VISIBLE : GONE);
-            copy.setVisibility(show ? VISIBLE : GONE);
-        });
-        LayoutParams linkSpace = new LayoutParams(-2, -2);
-        linkSpace.topMargin = dp(8);
-        body.addView(link, linkSpace);
-        body.addView(address, new LayoutParams(-1, -2));
-        body.addView(copy, new LayoutParams(-2, -2));
-        transfers = button("文件传输", true, this::showTransfers);
-        transfers.setVisibility(joined || !share.entries().isEmpty() ? VISIBLE : GONE);
-        body.addView(transfers, new LayoutParams(-2, -2));
+        copy.setTextColor(ACCENT);
+        copy.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        copy.setBackground(new RippleDrawable(ColorStateList.valueOf(0x18233d52), null, block(Color.WHITE, 0, false)));
+        Drawable copyIcon = getContext().getDrawable(R.drawable.ic_copy_message).mutate();
+        copyIcon.setTint(ACCENT);
+        copyIcon.setBounds(0, 0, dp(18), dp(18));
+        SpannableString copyLabel = new SpannableString("  复制连接地址");
+        copyLabel.setSpan(new ImageSpan(copyIcon, ImageSpan.ALIGN_BOTTOM), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        copy.setText(copyLabel);
+        copy.setContentDescription("复制连接地址");
+        card.addView(copy, new LayoutParams(-1, dp(54)));
+        body.addView(card, new LayoutParams(cardWidth, -2));
         scroll.addView(body, new ScrollView.LayoutParams(-1, -2));
         addView(scroll, new LayoutParams(-1, 0, 1));
+
+        LinearLayout footer = new LinearLayout(getContext());
+        footer.setOrientation(VERTICAL);
+        footer.setGravity(Gravity.BOTTOM);
+        footer.setPadding(dp(22), 0, dp(22), dp(14));
+        transfers = button("返回文件传输", true, this::showTransfers);
+        transfers.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        transfers.setBackground(new RippleDrawable(ColorStateList.valueOf(0x35ffffff), block(ACCENT, 13, false), null));
+        LayoutParams transferSpace = new LayoutParams(-1, dp(47));
+        transferSpace.bottomMargin = dp(9);
+        footer.addView(transfers, transferSpace);
         Button stop = button("结束分享", false, end);
-        LayoutParams stopSpace = new LayoutParams(-2, -2);
-        stopSpace.gravity = Gravity.CENTER;
-        stopSpace.bottomMargin = dp(17);
-        addView(stop, stopSpace);
+        stop.setTextColor(MUTED);
+        stop.setBackground(new RippleDrawable(ColorStateList.valueOf(0x18233d52), block(Color.WHITE, 13, true), null));
+        footer.addView(stop, new LayoutParams(-1, dp(44)));
+        addView(footer, new LayoutParams(-1, dp(114)));
+        updateCodeStatus(share.connectedPeers().size());
+    }
+
+    private void updateCodeStatus(int count) {
+        if (codeStatus == null || transfers == null) return;
+        if (count > 0) joined = true;
+        transfers.setVisibility(joined || !share.entries().isEmpty() || !share.messages().isEmpty() ? VISIBLE : GONE);
+        if (displayedPeerCount == count) return;
+        displayedPeerCount = count;
+        boolean connected = count > 0;
+        int color = connected ? 0xff2b735d : MUTED;
+        codeStatus.setText(connected ? count + " 台设备已连接" : "等待扫码");
+        codeStatus.setTextColor(color);
+        codeStatus.setEnabled(connected);
+        codeStatus.setFocusable(connected);
+        codeStatus.setBackground(connected ? new RippleDrawable(ColorStateList.valueOf(0x182b735d), block(0xffeaf3f0, 11, false), null) : null);
+        GradientDrawable dot = block(connected ? 0xff2b735d : 0xff8a9aaa, 4, false);
+        dot.setBounds(0, 0, dp(7), dp(7));
+        Drawable chevron = connected ? getContext().getDrawable(R.drawable.ic_chevron_down).mutate() : null;
+        if (chevron != null) chevron.setBounds(0, 0, dp(14), dp(14));
+        codeStatus.setCompoundDrawablePadding(dp(7));
+        codeStatus.setCompoundDrawables(dot, null, chevron, null);
+    }
+
+    private void showQrDevices() {
+        qrDeviceSheet = new PhoneSheet(getContext(), "已连接设备");
+        qrDeviceScroll = new ScrollView(getContext());
+        qrDeviceSheet.body.addView(qrDeviceScroll, new LayoutParams(-1, -2));
+        qrDeviceSignature = "";
+        qrDeviceSheet.dialog.setOnDismissListener(d -> { qrDeviceSheet = null; qrDeviceScroll = null; });
+        updateQrDeviceSheet(share.connectedPeers());
+        qrDeviceSheet.show(null);
+    }
+
+    private void updateQrDeviceSheet(List<PhoneShareServer.Peer> peers) {
+        if (qrDeviceScroll == null) return;
+        StringBuilder signature = new StringBuilder("peers:");
+        for (PhoneShareServer.Peer peer : peers) signature.append(peer.name).append('|').append(peer.ip).append('|').append(peer.kind).append('\n');
+        if (signature.toString().equals(qrDeviceSignature)) return;
+        qrDeviceSignature = signature.toString();
+        LinearLayout list = new LinearLayout(getContext());
+        list.setOrientation(VERTICAL);
+        if (peers.isEmpty()) {
+            TextView empty = label("暂无连接设备", 14, false);
+            empty.setTextColor(MUTED);
+            empty.setPadding(0, dp(12), 0, dp(12));
+            list.addView(empty, new LayoutParams(-1, -2));
+        }
+        for (PhoneShareServer.Peer peer : peers) {
+            if (list.getChildCount() != 0) {
+                View divider = new View(getContext());
+                divider.setBackgroundColor(RULE);
+                list.addView(divider, new LayoutParams(-1, dp(1)));
+            }
+            LinearLayout row = new LinearLayout(getContext());
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(10), 0, dp(10));
+            ImageView icon = new ImageView(getContext());
+            icon.setImageResource("computer".equals(peer.kind) ? R.drawable.ic_peer_monitor :
+                    "browser".equals(peer.kind) ? R.drawable.ic_share_devices : R.drawable.ic_peer_phone);
+            icon.setPadding(dp(8), dp(8), dp(8), dp(8));
+            icon.setBackground(block(0xffedf1f4, 10, false));
+            row.addView(icon, new LayoutParams(dp(36), dp(36)));
+            LinearLayout detail = new LinearLayout(getContext());
+            detail.setOrientation(VERTICAL);
+            detail.setPadding(dp(10), 0, dp(10), 0);
+            detail.addView(label(peer.name, 14, true));
+            TextView ip = label(peer.ip, 12, false);
+            ip.setTextColor(MUTED);
+            detail.addView(ip);
+            row.addView(detail, new LayoutParams(0, -2, 1));
+            View dot = new View(getContext());
+            dot.setBackground(block(0xff2b735d, 4, false));
+            row.addView(dot, new LayoutParams(dp(7), dp(7)));
+            list.addView(row, new LayoutParams(-1, -2));
+        }
+        qrDeviceScroll.removeAllViews();
+        qrDeviceScroll.addView(list, new ScrollView.LayoutParams(-1, -2));
+        qrDeviceScroll.setLayoutParams(new LayoutParams(-1, Math.min(dp(250), dp(60) * Math.max(1, peers.size()))));
     }
 
     private void showTransfers() {

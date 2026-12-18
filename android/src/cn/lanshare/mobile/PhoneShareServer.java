@@ -61,9 +61,9 @@ final class PhoneShareServer implements AutoCloseable {
     private volatile String peer = "对方设备";
 
     static final class Peer {
-        final String name, ip;
+        final String name, ip, kind;
         final long lastSeen;
-        Peer(String name, String ip) { this.name = name; this.ip = ip; lastSeen = System.currentTimeMillis(); }
+        Peer(String name, String ip, String kind) { this.name = name; this.ip = ip; this.kind = kind; lastSeen = System.currentTimeMillis(); }
     }
 
     static final class Message {
@@ -142,16 +142,20 @@ final class PhoneShareServer implements AutoCloseable {
         if (!active) return;
         String client = request.getQueryParameter("client");
         String nickname = request.getQueryParameter("nickname");
+        String kind = request.getQueryParameter("kind");
+        if (kind == null || !kind.matches("android-app|android-web|ios|computer|browser")) {
+            kind = userAgent != null && userAgent.contains("Android") ? "android-web" : userAgent != null && userAgent.contains("iPhone") ? "ios" : "browser";
+        }
         if (client != null && client.matches("[a-f0-9]{24}")) {
             String owner = "client:" + client;
             int sender = senderNumber(owner);
             String name = validNickname(nickname) ? nickname.trim() : "";
             if (name.isEmpty()) name = String.format(java.util.Locale.ROOT,"设备 %02d",sender);
             peers.remove("legacy:" + ip);
-            peers.put(owner,new Peer(name,ip));
+            peers.put(owner,new Peer(name,ip,kind));
         } else {
             for (Map.Entry<String, Peer> item : peers.entrySet()) if (item.getKey().startsWith("client:") && item.getValue().ip.equals(ip)) return;
-            peers.put("legacy:" + ip,new Peer(userAgent != null && userAgent.contains("Android") ? "另一台手机" : "对方设备",ip));
+            peers.put("legacy:" + ip,new Peer(userAgent != null && userAgent.contains("Android") ? "另一台手机" : "对方设备",ip,kind));
         }
     }
 

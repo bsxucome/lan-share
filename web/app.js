@@ -17,7 +17,7 @@
   const icons = {
     qr:'<path d="M3 9V4h5m8 0h5v5m0 6v5h-5m-8 0H3v-5M7 12h10"/>',
     code:'<path d="M3 3h6v6H3zm12 0h6v6h-6zM3 15h6v6H3zm12 0h2v2h-2zm4 4h2v2h-2z"/>',
-    chevron:'<path d="m9 5 7 7-7 7"/>',
+    phone:'<rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 17h2"/>',
     upload:'<path d="M12 16V4m-4 4 4-4 4 4M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>',
     tray:'<path d="M3 14h5l2 3h4l2-3h5m-18 0 3-7h12l3 7v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/>',
     end:'<path d="M10 17H5V7h5m5 2 3 3-3 3m-6-3h9"/>',
@@ -35,9 +35,9 @@
   const appTitle = '<h1><img src="/icon.svg" width="32" height="32" alt="">局域网分享</h1>';
   const tile = name => `<span class="tile">${icon(name)}</span>`;
   const button = (label, action, options = {}) => {
-    const {type = "", glyph = "", iconOnly = false, value = "", pressed, expanded, disabled = false, trailing = ""} = options;
+    const {type = "", glyph = "", iconOnly = false, value = "", pressed, expanded, disabled = false} = options;
     const accessibleName = iconOnly ? ` aria-label="${label}"${mobile ? "" : ` title="${label}"`}` : "";
-    return `<button type="button" class="${type}${iconOnly ? " icon-button" : ""}" data-action="${action}" data-value="${value}"${accessibleName}${typeof pressed === "boolean" ? ` aria-pressed="${pressed}"` : ""}${typeof expanded === "boolean" ? ` aria-expanded="${expanded}" aria-controls="qr-box"` : ""}${disabled ? " disabled" : ""}>${glyph ? icon(glyph) : ""}${iconOnly ? "" : label}${trailing ? `<span class="trailing-icon">${icon(trailing)}</span>` : ""}</button>`;
+    return `<button type="button" class="${type}${iconOnly ? " icon-button" : ""}" data-action="${action}" data-value="${value}"${accessibleName}${typeof pressed === "boolean" ? ` aria-pressed="${pressed}"` : ""}${typeof expanded === "boolean" ? ` aria-expanded="${expanded}" aria-controls="qr-box"` : ""}${disabled ? " disabled" : ""}>${glyph ? icon(glyph) : ""}${iconOnly ? "" : label}</button>`;
   };
 
   const jobByKey = new Map();
@@ -63,7 +63,7 @@
   let terminal = false;
   let sessionEnded = false;
   let polling = false;
-  let qrOpen = false;
+  let qrOpen = null;
   let choosingNative = false;
   let uploadsRunning = 0;
   let tab = "receive";
@@ -234,21 +234,15 @@
         </div>` : `<p>连接 Wi-Fi 或有线网络后重试。</p>${button("刷新","refresh")}`}
       </section>`;
     } else {
-      const expanded = !linked || qrOpen;
+      const expanded = qrOpen ?? !linked;
       panel = `<div class="workspace">
-        <div class="workspace-side">
-          <aside class="pair" aria-label="手机连接">
-            <div class="device-line"><h2>${linked ? "安卓手机" : "手机连接"}</h2>
-              <span class="device-status">${linked ? "已连接" : "待扫码"}</span></div>
-            <div class="pair-controls">
-              ${linked ? button("连接码","qr",{type:"pair-toggle",glyph:"code",trailing:"chevron",expanded}) :
-                `<span class="pair-toggle">${icon("code")}连接码</span>`}
-              ${expanded ? button("连接地址","address",{type:"pair-address",glyph:"copy"}) : ""}
+        <aside class="workspace-side" aria-label="连接与文件传输">
+          <div class="pair">
+            <div class="device-line">${tile("phone")}<div><h2>${linked ? "安卓手机" : "手机连接"}</h2>
+              <span class="device-status${linked ? " linked" : ""}">${linked ? "已连接" : "待扫码"}</span></div>
             </div>
-            <div class="qr-box" id="qr-box"${expanded ? "" : " hidden"}>
-              ${expanded ? qr(url) : ""}
-            </div>
-          </aside>
+            ${button("连接码","qr",{type:"pair-toggle",glyph:"code",expanded})}
+          </div>
           <section class="send-card" aria-labelledby="transfer-heading">
             <h2 id="transfer-heading">文件传输</h2>
             <div class="drop">
@@ -256,7 +250,10 @@
               ${button(choosingNative ? "正在选择…" : "发送文件","choose",{type:"primary",disabled:choosingNative})}
             </div>
           </section>
-        </div>
+          <div class="qr-box" id="qr-box"${expanded ? "" : " hidden"}>
+            ${expanded ? qr(url) + button("连接地址","address",{type:"pair-address quiet",glyph:"copy"}) : ""}
+          </div>
+        </aside>
         <section class="transfer-board" aria-labelledby="history-heading">
           <div class="section-head"><h2 id="history-heading">传输记录</h2>
             ${button("接收目录","folder",{type:"quiet",glyph:"folder",iconOnly:true})}</div>
@@ -357,7 +354,7 @@
     polling = true;
     try {
       const next = await api("/state");
-      if (!current.linked && next.linked) qrOpen = false;
+      if (current.linked !== next.linked || current.url !== next.url) qrOpen = null;
       current = next;
       receivedState = true;
       networkDown = false;
@@ -566,10 +563,10 @@
         return poll();
       case "start":
         current = await api("/start","POST",{address:document.getElementById("adapter").value});
-        qrOpen = true;
+        qrOpen = null;
         return render();
       case "qr":
-        qrOpen = !qrOpen;
+        qrOpen = !(qrOpen ?? !current.linked);
         return render();
       case "address":
         return dialogView("连接地址",`<p>手机和电脑需在同一局域网。</p><input id="copy-address" aria-label="连接地址" value="${safe(current.url)}" readonly>`,

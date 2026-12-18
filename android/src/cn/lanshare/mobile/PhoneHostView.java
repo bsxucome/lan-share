@@ -1,5 +1,6 @@
 package cn.lanshare.mobile;
 
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -13,7 +14,11 @@ import android.os.Handler;
 import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
 import android.text.TextWatcher;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.StyleSpan;
 import android.text.format.Formatter;
 import android.view.Gravity;
 import android.view.View;
@@ -56,6 +61,8 @@ final class PhoneHostView extends LinearLayout {
     private String messageDraft = "";
     private Button messageTab;
     private ScrollView messageScroll;
+    private Button stopButton;
+    private int largestHeight;
     private Button transfers;
     private TextView peer;
     private LinearLayout rows;
@@ -83,6 +90,21 @@ final class PhoneHostView extends LinearLayout {
     @Override protected void onDetachedFromWindow() {
         updates.removeCallbacks(tick);
         super.onDetachedFromWindow();
+    }
+
+    @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+        super.onSizeChanged(width,height,oldWidth,oldHeight);
+        if (width != oldWidth) largestHeight = height;
+        largestHeight = Math.max(largestHeight,height);
+        post(this::updateKeyboardLayout);
+    }
+
+    private void updateKeyboardLayout() {
+        if (code || stopButton == null || peer == null) return;
+        boolean typing = messaging && largestHeight - getHeight() > dp(90);
+        stopButton.setVisibility(typing ? GONE : VISIBLE);
+        peer.setVisibility(typing ? GONE : VISIBLE);
+        if (typing && messageScroll != null) messageScroll.post(() -> messageScroll.scrollTo(0,rows.getHeight()));
     }
 
     private void update() {
@@ -255,6 +277,9 @@ final class PhoneHostView extends LinearLayout {
             View spacer = new View(getContext());
             tabs.addView(spacer, new LayoutParams(0, 0, 1));
             tabs.addView(button("下载记录", false, downloads));
+        } else if (messaging) {
+            tabs.addView(new View(getContext()), new LayoutParams(0,0,1));
+            tabs.addView(button("昵称", false, this::editNickname));
         }
         LayoutParams tabSpace = new LayoutParams(-1, -2);
         tabSpace.setMargins(dp(16), 0, dp(16), dp(10));
@@ -270,13 +295,31 @@ final class PhoneHostView extends LinearLayout {
             messageScroll = scroll;
             showMessageComposer();
         }
-        Button stop = button("结束分享", false, end);
+        stopButton = button("结束分享", false, end);
         LayoutParams stopSpace = new LayoutParams(-2, -2);
         stopSpace.gravity = Gravity.CENTER;
         stopSpace.bottomMargin = dp(14);
-        addView(stop, stopSpace);
+        addView(stopButton, stopSpace);
         rendered = "";
         updateRows();
+        updateKeyboardLayout();
+    }
+
+    private void editNickname() {
+        EditText input = new EditText(getContext());
+        input.setSingleLine(true);
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(24)});
+        input.setHint("自动分配昵称");
+        input.setText(PhoneShareServer.nickname(getContext()));
+        input.setSelectAllOnFocus(true);
+        AlertDialog dialog = new AlertDialog.Builder(getContext()).setTitle("设备昵称").setView(input)
+                .setNegativeButton("取消",null).setPositiveButton("保存",null).create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String name = input.getText().toString().trim();
+            if (!PhoneShareServer.validNickname(name)) input.setError("设备昵称不能包含控制字符");
+            else { PhoneShareServer.saveNickname(getContext(),name); dialog.dismiss(); }
+        }));
+        dialog.show();
     }
 
     private void updateRows() {
@@ -387,23 +430,50 @@ final class PhoneHostView extends LinearLayout {
             empty.setGravity(Gravity.CENTER);
             rows.addView(empty, new LayoutParams(-1, dp(74)));
         }
+        PhoneShareServer.Message previous = null;
+        LinearLayout content = null;
         for (PhoneShareServer.Message message : messages) {
             boolean own = message.fromHost();
+            if (previous == null || previous.sender != message.sender || !previous.name.equals(message.name) || !previous.ip.equals(message.ip)) {
+                LinearLayout group = new LinearLayout(getContext());
+                group.setGravity((own ? Gravity.END : Gravity.START) | Gravity.TOP);
+                content = new LinearLayout(getContext());
+                content.setOrientation(VERTICAL);
+                content.setGravity(own ? Gravity.END : Gravity.START);
+                String name = own ? "我" : message.name;
+                SpannableStringBuilder sender = new SpannableStringBuilder(name + "  " + message.ip);
+                sender.setSpan(new StyleSpan(Typeface.BOLD),0,name.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                sender.setSpan(new ForegroundColorSpan(MUTED),name.length(),sender.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                TextView header = label("", 12, false);
+                header.setText(sender);
+                header.setMaxWidth(Math.max(dp(100), getResources().getDisplayMetrics().widthPixels - dp(104)));
+                header.setGravity(own ? Gravity.END : Gravity.START);
+                header.setPadding(dp(2),0,dp(2),dp(3));
+                content.addView(header,new LayoutParams(-2,-2));
+                String mark = message.name.equals("我的电脑") ? "PC" : message.name.equals("分享手机") || message.name.matches("设备 \\d+")
+                        ? String.format(java.util.Locale.ROOT,"%02d",message.sender) : new String(Character.toChars(message.name.codePointAt(0))).toUpperCase(java.util.Locale.ROOT);
+                TextView avatar = label(mark, 13, true);
+                int[] colors = {0xff6b7580,0xff54738d,0xff96765e,0xff527969,0xff81718e,0xff8b6568,0xff7c7955,0xff536879};
+                int color = message.sender == 0 ? 0 : (message.sender - 1) % 7 + 1;
+                avatar.setTextColor(Color.WHITE);
+                avatar.setGravity(Gravity.CENTER);
+                avatar.setBackground(block(colors[color],10,false));
+                avatar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                LayoutParams avatarSpace = new LayoutParams(dp(33),dp(33));
+                avatarSpace.topMargin = dp(20);
+                if (own) { avatarSpace.leftMargin = dp(8); group.addView(content,new LayoutParams(-2,-2)); group.addView(avatar,avatarSpace); }
+                else { avatarSpace.rightMargin = dp(8); group.addView(avatar,avatarSpace); group.addView(content,new LayoutParams(-2,-2)); }
+                LayoutParams groupSpace = new LayoutParams(-1,-2);
+                groupSpace.topMargin = dp(18);
+                rows.addView(group,groupSpace);
+            }
             LinearLayout row = new LinearLayout(getContext());
-            row.setGravity((own ? Gravity.END : Gravity.START) | Gravity.BOTTOM);
-            LinearLayout content = new LinearLayout(getContext());
-            content.setOrientation(VERTICAL);
-            TextView ip = label(message.ip, 11, false);
-            ip.setTextColor(MUTED);
-            ip.setGravity(own ? Gravity.END : Gravity.START);
-            ip.setPadding(dp(4), 0, dp(4), dp(4));
-            content.addView(ip, new LayoutParams(-1, -2));
+            row.setGravity((own ? Gravity.END : Gravity.START) | Gravity.CENTER_VERTICAL);
             TextView bubble = label(message.text, 14, false);
             bubble.setTextIsSelectable(true);
             bubble.setPadding(dp(12), dp(9), dp(12), dp(9));
-            bubble.setMaxWidth(Math.max(dp(96), getResources().getDisplayMetrics().widthPixels - dp(100)));
+            bubble.setMaxWidth(Math.max(dp(96), getResources().getDisplayMetrics().widthPixels - dp(126)));
             bubble.setBackground(block(own ? 0xffe4edf5 : 0xffe9edf1, 11, false));
-            content.addView(bubble, new LayoutParams(-2, -2));
             ImageView copy = new ImageView(getContext());
             copy.setImageResource(R.drawable.ic_copy_message);
             copy.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
@@ -415,12 +485,13 @@ final class PhoneHostView extends LinearLayout {
                 Toast.makeText(getContext(), "已复制", Toast.LENGTH_SHORT).show();
             });
             copy.setFocusable(true);
-            LayoutParams copySpace = new LayoutParams(dp(44), dp(44));
-            if (own) { row.addView(copy, copySpace); row.addView(content, new LayoutParams(-2, -2)); }
-            else { row.addView(content, new LayoutParams(-2, -2)); row.addView(copy, copySpace); }
-            LayoutParams rowSpace = new LayoutParams(-1, -2);
-            rowSpace.topMargin = dp(12);
-            rows.addView(row, rowSpace);
+            LayoutParams copySpace = new LayoutParams(dp(38), dp(38));
+            if (own) { row.addView(copy, copySpace); row.addView(bubble, new LayoutParams(-2, -2)); }
+            else { row.addView(bubble, new LayoutParams(-2, -2)); row.addView(copy, copySpace); }
+            LayoutParams rowSpace = new LayoutParams(-2, -2);
+            rowSpace.topMargin = dp(4);
+            content.addView(row, rowSpace);
+            previous = message;
         }
         messageScroll.post(() -> messageScroll.scrollTo(0, atBottom ? rows.getHeight() : scroll));
     }

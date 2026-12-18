@@ -79,7 +79,15 @@
   let messageAttempt = null;
   let messageSending = false;
   let unreadMessages = false;
-  const messageClient = /^[a-f0-9]{24}$/.test(browserKey) ? browserKey : clientKey;
+  const nativeIdentity = navigator.userAgent.match(/LanShareDeviceId\/([a-f0-9]{24})\b/);
+  const messageClient = nativeIdentity?.[1] || (/^[a-f0-9]{24}$/.test(browserKey) ? browserKey : clientKey);
+  let messageNickname = "";
+  try {
+    const encoded = navigator.userAgent.match(/LanShareName\/([^\s]*)/);
+    messageNickname = encoded ? decodeURIComponent(encoded[1]) : localStorage.getItem("lan-share-nickname") || "";
+  } catch (error) {}
+  let largestViewport = 0;
+  let viewportWidth = 0;
   host.classList.toggle("mobile", mobile);
   document.documentElement.classList.toggle("desktop-mode", !mobile);
 
@@ -230,10 +238,32 @@
       "tab", {value:"messages",pressed:tab === "messages"});
   }
 
+  function messageRows() {
+    const groups = [];
+    const legacySenders = new Map();
+    for (const message of messageList) {
+      const identity = message.own ? "self" : message.ip;
+      if (!legacySenders.has(identity)) legacySenders.set(identity, legacySenders.size + 1);
+      const sender = Number.isSafeInteger(message.sender) ? message.sender : legacySenders.get(identity);
+      const name = message.name || (message.own ? "我" : `设备 ${String(sender).padStart(2,"0")}`);
+      const previous = groups[groups.length-1];
+      if (previous && previous.sender === sender && previous.name === name && previous.ip === message.ip && previous.own === message.own) previous.messages.push(message);
+      else groups.push({sender,name,ip:message.ip,own:message.own,messages:[message]});
+    }
+    return groups.map(group => {
+      const mark = group.name === "我的电脑" ? "PC" : group.name === "分享手机" || /^设备 \d+$/.test(group.name)
+        ? String(group.sender).padStart(2,"0") : Array.from(group.name)[0]?.toUpperCase() || "?";
+      const color = group.sender === 0 ? 0 : (group.sender - 1) % 7 + 1;
+      return `<div class="message-row${group.own ? " own" : ""}" data-sender="${group.sender}">
+        <span class="message-avatar" data-color="${color}" aria-hidden="true">${safe(mark)}</span>
+        <div class="message-content"><div class="message-sender"><strong>${safe(group.own ? "我" : group.name)}</strong><span class="message-ip">${safe(group.ip)}</span></div>
+        ${group.messages.map(message => `<div class="message-bubble-row"><div class="message-bubble" data-message-id="${safe(message.id)}">${safe(message.text)}</div>
+        ${button("复制消息","copy-message",{type:"quiet",glyph:"copy",iconOnly:true,value:safe(message.id)})}</div>`).join("")}</div></div>`;
+    }).join("");
+  }
+
   function messageView() {
-    const rows = messageList.map(message => `<div class="message-row${message.own ? " own" : ""}">
-      <div class="message-content"><span class="message-ip">${safe(message.ip)}</span><div class="message-bubble">${safe(message.text)}</div></div>
-      ${button("复制消息","copy-message",{type:"quiet",glyph:"copy",iconOnly:true,value:safe(message.id)})}</div>`).join("");
+    const rows = messageRows();
     const disabled = !current.active || networkDown || terminal;
     return `<div class="message-panel"><div class="message-list" role="log" aria-label="文本消息">${rows || '<p class="message-empty">暂无消息</p>'}</div>
       <div class="message-composer"><textarea id="message-text" aria-label="文本消息" placeholder="输入或粘贴文本" maxlength="4000"${disabled ? " disabled" : ""}>${safe(messageDraft)}</textarea>
@@ -271,7 +301,7 @@
     if (!messageDraft.trim() || messageSending || !current.active || networkDown || terminal) return;
     const text = messageDraft;
     const key = textSession;
-    if (!messageAttempt || messageAttempt.text !== text) messageAttempt = {id:randomKey(),text};
+    if (!messageAttempt || messageAttempt.text !== text) messageAttempt = {id:randomKey(),text,nickname:messageNickname};
     const attempt = messageAttempt;
     messageSending = true;
     render();
@@ -308,7 +338,7 @@
       const copied = document.execCommand("copy");
       field.remove();
       if (copied) return messageFeedback("已复制");
-      const bubble = [...host.querySelectorAll(".message-row")].find(row => row.querySelector('[data-action="copy-message"]')?.dataset.value === id)?.querySelector(".message-bubble");
+      const bubble = [...host.querySelectorAll(".message-bubble")].find(row => row.dataset.messageId === id);
       if (bubble) {
         const selection = window.getSelection();
         const range = document.createRange();
@@ -359,7 +389,7 @@
         <section class="transfer-board" aria-label="传输记录与消息">
           <div class="workspace-tabs"><div class="tabs" role="group" aria-label="桌面端功能">
             ${button("传输记录","tab",{value:"records",pressed:tab !== "messages"})}${messageTab()}
-          </div>${tab !== "messages" ? button("接收目录","folder",{type:"quiet",glyph:"folder",iconOnly:true}) : ""}</div>
+          </div>${tab !== "messages" ? button("接收目录","folder",{type:"quiet",glyph:"folder",iconOnly:true}) : button("昵称","nickname",{type:"quiet nickname-button"})}</div>
           ${tab === "messages" ? messageView() : historyGroup("receive","接收",files.filter(file => file.kind === "in")) + historyGroup("send","发送",files.filter(file => file.kind !== "in"))}
         </section>
       </div>`;
@@ -385,7 +415,7 @@
         ${button("发送","tab",{value:"send",pressed:tab === "send"})}
         ${Number.isSafeInteger(current.messageCount) ? messageTab() : ""}
       </div>
-      ${receive ? downloads : ""}
+      ${receive ? downloads : tab === "messages" ? button("昵称","nickname",{type:"quiet nickname-button"}) : ""}
     </div></header>` : `<header class="chrome"><div class="chrome-inner">${appTitle}${downloads}</div></header>`;
     const device = current.peer ? "对方设备" : "电脑";
     const title = sessionEnded ? device + "已结束分享" : terminal ? "连接码已失效" : "暂时连不上" + device;
@@ -424,6 +454,23 @@
     }
   }
 
+  function updateMessageViewport() {
+    if (!mobile) return;
+    const active = tab === "messages" && Boolean(host.querySelector(".message-panel"));
+    const height = Math.round(window.visualViewport?.height || window.innerHeight);
+    const width = window.innerWidth;
+    if (viewportWidth !== width) { viewportWidth = width; largestViewport = height; }
+    largestViewport = Math.max(height,largestViewport);
+    const list = host.querySelector(".message-list");
+    const changed = host.style.getPropertyValue("--message-viewport") !== `${height}px`;
+    const bottom = list && list.scrollHeight - list.scrollTop - list.clientHeight < 35;
+    host.style.setProperty("--message-viewport",`${height}px`);
+    host.classList.toggle("message-mode",active);
+    document.documentElement.classList.toggle("message-mode",active);
+    host.classList.toggle("message-keyboard",active && largestViewport - height > 100);
+    if (list && changed && (bottom || document.activeElement?.id === "message-text")) list.scrollTop = list.scrollHeight;
+  }
+
   function render() {
     const next = JSON.stringify([receivedState, terminal, sessionEnded, networkDown, current.active, current.linked, current.url, current.peer,
       current.addresses, current.canUpdate, availableUpdate?.latest, qrOpen, tab, choosingNative, [...downloadClicks.keys()], [...nativeSentFiles],
@@ -435,11 +482,34 @@
       const oldMessages = host.querySelector(".message-list");
       const oldScroll = oldMessages?.scrollTop || 0;
       const bottom = !oldMessages || oldMessages.scrollHeight - oldScroll - oldMessages.clientHeight < 30;
+      // Preserve the actual editor and its input connection while incoming messages or file state change.
+      if (mobile && tab === "messages" && oldMessages && !networkDown && !terminal && current.active && host.querySelector(".phone-status")) {
+        const snapshot = document.createElement("template");
+        snapshot.innerHTML = mobileView();
+        const incomingHeader = snapshot.content.querySelector(".phone-toolbar");
+        const header = host.querySelector(".phone-toolbar");
+        if (header && incomingHeader && header.innerHTML !== incomingHeader.innerHTML) header.replaceWith(incomingHeader);
+        const incomingList = snapshot.content.querySelector(".message-list");
+        if (incomingList && oldMessages.innerHTML !== incomingList.innerHTML) oldMessages.innerHTML = incomingList.innerHTML;
+        const editor = host.querySelector("#message-text");
+        if (editor.value !== messageDraft) editor.value = messageDraft;
+        editor.disabled = false;
+        host.querySelector('[data-action="message-send"]').disabled = messageSending || !messageDraft.trim();
+        const footer = host.querySelector(".phone-status");
+        const nextFooter = snapshot.content.querySelector(".phone-status");
+        if (footer && nextFooter && footer.innerHTML !== nextFooter.innerHTML) footer.innerHTML = nextFooter.innerHTML;
+        signature = next;
+        updateMessageViewport();
+        oldMessages.scrollTop = bottom ? oldMessages.scrollHeight : oldScroll;
+        updateProgress();
+        return;
+      }
       const key = focused && focused.dataset.action;
       const value = focused && focused.dataset.value;
       const address = document.getElementById("adapter");
       const previousAddress = address && address.value;
       host.innerHTML = mobile ? mobileView() : desktopView();
+      updateMessageViewport();
       host.setAttribute("aria-busy", "false");
       const selector = document.getElementById("adapter");
       if (previousAddress) {
@@ -746,6 +816,17 @@
         return render();
       case "message-send":
         return sendText();
+      case "nickname":
+        return dialogView("设备昵称",`<input id="message-nickname" aria-label="设备昵称" maxlength="24" value="${safe(messageNickname)}" placeholder="自动分配昵称">`,button("取消","close") + button("保存","save-nickname",{type:"primary"}));
+      case "save-nickname": {
+        const name = dialog.querySelector("#message-nickname")?.value.trim() || "";
+        if (/[\x00-\x1f\x7f-\x9f]/.test(name)) return showNotice("设备昵称不能包含控制字符");
+        messageNickname = name;
+        try { localStorage.setItem("lan-share-nickname",name); } catch (error) {}
+        dialog.close();
+        if (nativeIdentity) location.href = prefix + "/message-nickname#" + encodeURIComponent(name);
+        return;
+      }
       case "copy-message":
         return copyMessage(value);
       case "select":
@@ -774,7 +855,7 @@
     } catch (error) {
       showNotice(error.message);
     } finally {
-      control.disabled = false;
+      control.disabled = control.dataset.action === "message-send" && (messageSending || !messageDraft.trim() || !current.active || networkDown || terminal);
     }
   });
   host.addEventListener("change", event => {
@@ -786,6 +867,9 @@
     if (messageAttempt && messageAttempt.text !== messageDraft) messageAttempt = null;
     const send = host.querySelector('[data-action="message-send"]');
     if (send) send.disabled = messageSending || !messageDraft.trim();
+  });
+  host.addEventListener("pointerdown", event => {
+    if (mobile && document.activeElement?.id === "message-text" && event.target.closest('[data-action="message-send"]')) event.preventDefault();
   });
   host.addEventListener("keydown", event => {
     if (!mobile && event.target.id === "message-text" && event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
@@ -832,6 +916,11 @@
     void enqueue([...event.dataTransfer.files]).catch(error => showNotice(error.message));
   });
   void poll().then(() => { if (!mobile && current.canUpdate) void checkUpdate(false); });
+  if (mobile) {
+    updateMessageViewport();
+    window.addEventListener("resize",updateMessageViewport);
+    window.visualViewport?.addEventListener("resize",updateMessageViewport);
+  }
   setInterval(() => { void poll(); }, 800);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {

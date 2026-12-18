@@ -14,7 +14,7 @@
             android:exported="false" android:grantUriPermissions="true"/>
         <provider android:name=".UpdateFileProvider" android:authorities="cn.lanshare.mobile.update"
             android:exported="false" android:grantUriPermissions="true"/>
-        <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait">
+        <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait" android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>

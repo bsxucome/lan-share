@@ -211,11 +211,11 @@ function messageOwner(req, admin) {
 }
 
 function messageView(message, owner) {
-  return {id: message.id, text: message.text, ip: message.ip, own: message.owner === owner};
+  return {id: message.id, text: message.text, ip: message.ip, sender: message.sender, name: message.name, own: message.owner === owner};
 }
 
 async function sendMessage(active, req, admin, owner) {
-  const {id, text} = await readJson(req) || {};
+  const {id, text, nickname} = await readJson(req) || {};
   stillActive(active);
   if (!/^[a-f0-9]{24}$/.test(typeof id === "string" ? id : "") ||
     typeof text !== "string" || !text.trim() || text.length > 4000) {
@@ -228,7 +228,13 @@ async function sendMessage(active, req, admin, owner) {
     return messageView(existing, owner);
   }
   if (active.messages.size >= 1000) throw new RequestError(429, "本次分享的消息已满，请重新开启分享");
-  const message = {id: randomBytes(16).toString("hex"), owner, text,
+  if (nickname !== undefined && (typeof nickname !== "string" || nickname.length > 24 || /[\x00-\x1f\x7f-\x9f]/.test(nickname))) {
+    throw new RequestError(400, "设备昵称无效");
+  }
+  if (!active.messageSenders.has(owner)) active.messageSenders.set(owner, admin ? 0 : active.nextMessageSender++);
+  const sender = active.messageSenders.get(owner);
+  const name = nickname?.trim() || (admin ? "我的电脑" : `设备 ${String(sender).padStart(2,"0")}`);
+  const message = {id: randomBytes(16).toString("hex"), owner, sender, name, text,
     ip: admin ? active.adapter.address : req.socket.remoteAddress.replace(/^::ffff:/, "")};
   active.messages.set(key, message);
   return messageView(message, owner);
@@ -250,7 +256,8 @@ async function beginShare(address) {
     temp = await fsp.mkdtemp(path.join(inbox, ".未完成-"));
     const active = {
       key: randomBytes(24).toString("hex"),
-      adapter, temp, files: new Map(), uploads: new Map(), messages: new Map(), pending: new Set(), lastSeen: 0, closing: false,
+      adapter, temp, files: new Map(), uploads: new Map(), messages: new Map(), messageSenders: new Map(), nextMessageSender: 1,
+      pending: new Set(), lastSeen: 0, closing: false,
     };
     active.server = listener((req, res) => lanRequest(active, req, res));
     await bind(active.server, 0, adapter.address);
@@ -277,6 +284,7 @@ async function endShare() {
     active.files.clear();
     active.uploads.clear();
     active.messages.clear();
+    active.messageSenders.clear();
     return finalState;
   });
   try {

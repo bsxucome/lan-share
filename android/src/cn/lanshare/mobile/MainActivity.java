@@ -582,7 +582,7 @@ public final class MainActivity extends Activity {
         web.getSettings().setDomStorageEnabled(true);
         web.getSettings().setAllowFileAccess(false);
         web.getSettings().setUserAgentString(web.getSettings().getUserAgentString() +
-                " LanShareAndroid/" + appVersion() + " LanShareNativeDownloads/1 LanShareNativeReconnect/1 LanShareNativeOpenFiles/1");
+                " LanShareAndroid/" + appVersion() + " LanShareNativeDownloads/1 LanShareNativeReconnect/1 LanShareNativeOpenFiles/1 LanShareNativeMessages/1");
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, false);
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
@@ -794,6 +794,13 @@ public final class MainActivity extends Activity {
             web.post(this::returnToPairing);
         } else if (url.equals(session + "/downloads")) {
             showDownloads();
+        } else if (url.startsWith(session + "/copy-message#")) {
+            String text = target.getFragment();
+            if (text != null && text.length() <= 4000 && !text.isEmpty()) {
+                ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                clipboard.setPrimaryClip(ClipData.newPlainText("局域网消息", text));
+                toast("已复制");
+            }
         } else if (url.startsWith(session + "/open-received/")) {
             String id = url.substring((session + "/open-received/").length());
             if (FILE_ID.matcher(id).matches()) openReceived(web, id, session + "/api/download/" + id, connection + "/api/download/" + id);

@@ -9,6 +9,7 @@
   const nativeDownloads = android && navigator.userAgent.includes("LanShareNativeDownloads/1");
   const nativeReconnect = android && navigator.userAgent.includes("LanShareNativeReconnect/1");
   const nativeOpenFiles = android && navigator.userAgent.includes("LanShareNativeOpenFiles/1");
+  const nativeMessages = android && navigator.userAgent.includes("LanShareNativeMessages/1");
   const wifiDirect = android && navigator.userAgent.includes("LanShareWifiDirect/1");
   const nativeSentFiles = new Map();
   const localFileToken = /^[0-9a-f]{32}$/;
@@ -72,6 +73,13 @@
   let dragDepth = 0;
   let availableUpdate = null;
   let checkingUpdate = false;
+  let textSession = "";
+  let messageList = [];
+  let messageDraft = "";
+  let messageAttempt = null;
+  let messageSending = false;
+  let unreadMessages = false;
+  const messageClient = /^[a-f0-9]{24}$/.test(browserKey) ? browserKey : clientKey;
   host.classList.toggle("mobile", mobile);
   document.documentElement.classList.toggle("desktop-mode", !mobile);
 
@@ -217,6 +225,100 @@
     field.querySelector(".network-address").textContent = selected.value;
   }
 
+  function messageTab() {
+    return button("消息" + (unreadMessages ? '<span class="message-unread" aria-label="有未读消息"></span>' : ""),
+      "tab", {value:"messages",pressed:tab === "messages"});
+  }
+
+  function messageView() {
+    const rows = messageList.map(message => `<div class="message-row${message.own ? " own" : ""}">
+      <div class="message-content"><span class="message-ip">${safe(message.ip)}</span><div class="message-bubble">${safe(message.text)}</div></div>
+      ${button("复制消息","copy-message",{type:"quiet",glyph:"copy",iconOnly:true,value:safe(message.id)})}</div>`).join("");
+    const disabled = !current.active || networkDown || terminal;
+    return `<div class="message-panel"><div class="message-list" role="log" aria-label="文本消息">${rows || '<p class="message-empty">暂无消息</p>'}</div>
+      <div class="message-composer"><textarea id="message-text" aria-label="文本消息" placeholder="输入或粘贴文本" maxlength="4000"${disabled ? " disabled" : ""}>${safe(messageDraft)}</textarea>
+      ${button("发送","message-send",{type:"primary",disabled:disabled || messageSending || !messageDraft.trim()})}</div><div class="message-feedback" role="status"></div></div>`;
+  }
+
+  function syncMessageSession(state) {
+    const key = state.active ? (mobile ? prefix : state.url) : "";
+    if (key === textSession) return;
+    textSession = key;
+    messageList = [];
+    messageDraft = "";
+    messageAttempt = null;
+    messageSending = false;
+    unreadMessages = false;
+    if (tab === "messages") tab = mobile ? "receive" : "records";
+  }
+
+  async function refreshMessages(state) {
+    if (!state.active || !Number.isSafeInteger(state.messageCount) || state.messageCount === messageList.length) return;
+    const key = textSession;
+    const {messages} = await api("/messages?client=" + messageClient);
+    if (!current.active || key !== textSession || !Array.isArray(messages)) return;
+    const known = new Set(messageList.map(message => message.id));
+    if ((tab !== "messages" || document.hidden) && messages.some(message => !message.own && !known.has(message.id))) unreadMessages = true;
+    messageList = messages;
+  }
+
+  function messageFeedback(text) {
+    const feedback = host.querySelector(".message-feedback");
+    if (feedback) feedback.textContent = text;
+  }
+
+  async function sendText() {
+    if (!messageDraft.trim() || messageSending || !current.active || networkDown || terminal) return;
+    const text = messageDraft;
+    const key = textSession;
+    if (!messageAttempt || messageAttempt.text !== text) messageAttempt = {id:randomKey(),text};
+    const attempt = messageAttempt;
+    messageSending = true;
+    render();
+    try {
+      const {message} = await api("/messages?client=" + messageClient,"POST",attempt);
+      if (key !== textSession) return;
+      if (!messageList.some(item => item.id === message.id)) messageList.push(message);
+      if (messageDraft === text) messageDraft = "";
+      messageAttempt = null;
+    } catch (error) {
+      if (key === textSession) showNotice(error.message);
+    } finally {
+      if (key === textSession) { messageSending = false; render(); void poll(); }
+    }
+  }
+
+  async function copyMessage(id) {
+    const message = messageList.find(item => item.id === id);
+    if (!message) return;
+    if (nativeMessages) {
+      location.href = prefix + "/copy-message#" + encodeURIComponent(message.text);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(message.text);
+      messageFeedback("已复制");
+    } catch (error) {
+      const field = document.createElement("textarea");
+      field.value = message.text;
+      field.setAttribute("readonly", "");
+      field.className = "copy-helper";
+      host.append(field);
+      field.select();
+      const copied = document.execCommand("copy");
+      field.remove();
+      if (copied) return messageFeedback("已复制");
+      const bubble = [...host.querySelectorAll(".message-row")].find(row => row.querySelector('[data-action="copy-message"]')?.dataset.value === id)?.querySelector(".message-bubble");
+      if (bubble) {
+        const selection = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(bubble);
+        selection.removeAllRanges(); selection.addRange(range);
+        messageFeedback("已选中文本，可手动复制");
+      }
+    }
+  }
+
   function desktopView() {
     const {active, linked, url, addresses, files} = current;
     let panel;
@@ -254,11 +356,11 @@
             ${expanded ? qr(url) + button("连接地址","address",{type:"pair-address quiet",glyph:"copy"}) : ""}
           </div>
         </aside>
-        <section class="transfer-board" aria-labelledby="history-heading">
-          <div class="section-head"><h2 id="history-heading">传输记录</h2>
-            ${button("接收目录","folder",{type:"quiet",glyph:"folder",iconOnly:true})}</div>
-          ${historyGroup("receive","接收",files.filter(file => file.kind === "in"))}
-          ${historyGroup("send","发送",files.filter(file => file.kind !== "in"))}
+        <section class="transfer-board" aria-label="传输记录与消息">
+          <div class="workspace-tabs"><div class="tabs" role="group" aria-label="桌面端功能">
+            ${button("传输记录","tab",{value:"records",pressed:tab !== "messages"})}${messageTab()}
+          </div>${tab !== "messages" ? button("接收目录","folder",{type:"quiet",glyph:"folder",iconOnly:true}) : ""}</div>
+          ${tab === "messages" ? messageView() : historyGroup("receive","接收",files.filter(file => file.kind === "in")) + historyGroup("send","发送",files.filter(file => file.kind !== "in"))}
         </section>
       </div>`;
     }
@@ -280,7 +382,8 @@
     const header = receivedState && (!terminal || current.files.length) ? `<header class="phone-toolbar"><div class="phone-toolbar-inner">
       <div class="tabs" role="group" aria-label="收发文件">
         ${button("接收" + badge,"tab",{value:"receive",pressed:receive})}
-        ${button("发送","tab",{value:"send",pressed:!receive})}
+        ${button("发送","tab",{value:"send",pressed:tab === "send"})}
+        ${Number.isSafeInteger(current.messageCount) ? messageTab() : ""}
       </div>
       ${receive ? downloads : ""}
     </div></header>` : `<header class="chrome"><div class="chrome-inner">${appTitle}${downloads}</div></header>`;
@@ -297,7 +400,7 @@
     <div class="body">
         ${status}
         ${!receivedState && !unavailable ? '<p class="empty">正在连接…</p>' : ""}
-        ${showTransfers ? `<section class="mobile-transfers" aria-label="${receive ? "接收文件" : "发送文件"}">
+        ${showTransfers && tab === "messages" ? messageView() : showTransfers ? `<section class="mobile-transfers" aria-label="${receive ? "接收文件" : "发送文件"}">
           ${!unavailable && receive && android && pending.length > 1 ? `<div class="bulk">${button("全部接收","download-all",{type:"soft"})}</div>` : ""}
           ${unavailable || receive ? "" : button("选择文件","select",{type:"primary send-mobile",glyph:"upload"})}
           ${list(files,empty)}
@@ -324,9 +427,14 @@
   function render() {
     const next = JSON.stringify([receivedState, terminal, sessionEnded, networkDown, current.active, current.linked, current.url, current.peer,
       current.addresses, current.canUpdate, availableUpdate?.latest, qrOpen, tab, choosingNative, [...downloadClicks.keys()], [...nativeSentFiles],
+      current.messageCount, messageList.map(message => message.id), unreadMessages, messageSending,
       current.files.map(({offset, ...file}) => file), [...jobByKey.values()].map(job => job.id)]);
     if (next !== signature) {
       const focused = document.activeElement;
+      const messageInput = focused?.id === "message-text" ? [focused.selectionStart,focused.selectionEnd] : null;
+      const oldMessages = host.querySelector(".message-list");
+      const oldScroll = oldMessages?.scrollTop || 0;
+      const bottom = !oldMessages || oldMessages.scrollHeight - oldScroll - oldMessages.clientHeight < 30;
       const key = focused && focused.dataset.action;
       const value = focused && focused.dataset.value;
       const address = document.getElementById("adapter");
@@ -344,6 +452,12 @@
       if (key && host.querySelector(`[data-action="${key}"][data-value="${value}"]`)) {
         host.querySelector(`[data-action="${key}"][data-value="${value}"]`).focus({preventScroll:true});
       }
+      const newMessages = host.querySelector(".message-list");
+      if (newMessages) newMessages.scrollTop = bottom ? newMessages.scrollHeight : oldScroll;
+      const text = document.getElementById("message-text");
+      if (messageInput && text && !text.disabled) {
+        text.focus({preventScroll:true}); text.setSelectionRange(...messageInput);
+      }
       signature = next;
     }
     updateProgress();
@@ -358,6 +472,8 @@
       current = next;
       receivedState = true;
       networkDown = false;
+      syncMessageSession(next);
+      try { await refreshMessages(next); } catch (error) { /* Retry message retrieval with the next state poll. */ }
       if (mobile && !next.active) {
         sessionEnded = terminal = true;
       }
@@ -378,6 +494,7 @@
     } finally {
       polling = false;
       if (mobile && terminal) {
+        syncMessageSession({active:false});
         for (const job of jobByKey.values()) {
           try { localStorage.removeItem(job.storageKey); } catch (error) {}
         }
@@ -563,6 +680,7 @@
         return poll();
       case "start":
         current = await api("/start","POST",{address:document.getElementById("adapter").value});
+        syncMessageSession(current);
         qrOpen = null;
         return render();
       case "qr":
@@ -588,6 +706,7 @@
       case "confirm-end":
         if (dialog.open) dialog.close();
         current = await api("/end","POST",{});
+        syncMessageSession(current);
         return render();
       case "choose": {
         if (choosingNative) return;
@@ -623,7 +742,12 @@
         return;
       case "tab":
         tab = value;
+        if (tab === "messages") unreadMessages = false;
         return render();
+      case "message-send":
+        return sendText();
+      case "copy-message":
+        return copyMessage(value);
       case "select":
         if (mobile && (terminal || networkDown)) return;
         picker.click();
@@ -655,6 +779,18 @@
   });
   host.addEventListener("change", event => {
     if (event.target.id === "adapter") syncNetworkPicker(event.target);
+  });
+  host.addEventListener("input", event => {
+    if (event.target.id !== "message-text") return;
+    messageDraft = event.target.value;
+    if (messageAttempt && messageAttempt.text !== messageDraft) messageAttempt = null;
+    const send = host.querySelector('[data-action="message-send"]');
+    if (send) send.disabled = messageSending || !messageDraft.trim();
+  });
+  host.addEventListener("keydown", event => {
+    if (!mobile && event.target.id === "message-text" && event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault(); void sendText();
+    }
   });
   dialog.addEventListener("change", event => {
     if (event.target.name === "receive-mode") {
@@ -697,7 +833,10 @@
   });
   void poll().then(() => { if (!mobile && current.canUpdate) void checkUpdate(false); });
   setInterval(() => { void poll(); }, 800);
-  if (mobile) document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") void poll();
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      if (tab === "messages" && unreadMessages) { unreadMessages = false; render(); }
+      void poll();
+    }
   });
 })();

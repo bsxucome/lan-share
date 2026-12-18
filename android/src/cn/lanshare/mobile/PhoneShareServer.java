@@ -48,12 +48,28 @@ final class PhoneShareServer implements AutoCloseable {
     private final String prefix = "/s/" + randomId() + randomId().substring(0, 16);
     private final Map<String, Entry> files = new LinkedHashMap<>();
     private final Map<String, Entry> uploads = new LinkedHashMap<>();
+    private final Map<String, Message> messages = new LinkedHashMap<>();
     private final Set<Socket> sockets = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private final ThreadPoolExecutor clients = new ThreadPoolExecutor(0, 12, 30, TimeUnit.SECONDS,
             new SynchronousQueue<>());
     private volatile boolean active = true;
     private volatile long lastSeen;
     private volatile String peer = "对方设备";
+
+    static final class Message {
+        final String id = randomId();
+        final String owner;
+        final String text;
+        final String ip;
+
+        Message(String owner, String text, String ip) {
+            this.owner = owner;
+            this.text = text;
+            this.ip = ip;
+        }
+
+        boolean fromHost() { return "host".equals(owner); }
+    }
 
     static final class Entry {
         final String id = randomId();
@@ -96,6 +112,41 @@ final class PhoneShareServer implements AutoCloseable {
         List<Entry> records = new ArrayList<>(files.values());
         Collections.reverse(records);
         return records;
+    }
+
+    synchronized List<Message> messages() { return new ArrayList<>(messages.values()); }
+
+    synchronized void sendText(String text) throws IOException {
+        try { addMessage("host", randomId().substring(0, 24), text, address.getHostAddress()); }
+        catch (BadRequest error) { throw new IOException(error.getMessage()); }
+    }
+
+    private synchronized Message addMessage(String owner, String id, String text, String ip) throws BadRequest {
+        if (!active) throw new BadRequest(410, "分享已结束");
+        if (!id.matches("[a-f0-9]{24}") || text == null || text.trim().isEmpty() || text.length() > 4000)
+            throw new BadRequest(400, "请输入不超过 4000 字的文本消息");
+        String key = owner + ":" + id;
+        Message existing = messages.get(key);
+        if (existing != null) {
+            if (!existing.text.equals(text)) throw new BadRequest(409, "消息编号已使用");
+            return existing;
+        }
+        if (messages.size() >= 1000) throw new BadRequest(429, "本次分享的消息已满，请重新开启分享");
+        Message message = new Message(owner, text, ip);
+        messages.put(key, message);
+        return message;
+    }
+
+    private JSONObject messageView(Message message, String owner) throws JSONException {
+        return new JSONObject().put("id", message.id).put("text", message.text).put("ip", message.ip)
+                .put("own", message.owner.equals(owner));
+    }
+
+    private synchronized JSONObject messageState(String owner) throws JSONException, BadRequest {
+        if (!active) throw new BadRequest(410, "分享已结束");
+        JSONArray values = new JSONArray();
+        for (Message message : messages.values()) values.put(messageView(message, owner));
+        return new JSONObject().put("messages", values);
     }
 
     synchronized void offer(Uri source, String name, long size) throws IOException {
@@ -163,6 +214,24 @@ final class PhoneShareServer implements AutoCloseable {
                 return;
             }
             try {
+                if ("/messages".equals(operation) && ("GET".equals(method) || "POST".equals(method))) {
+                    String key = Uri.parse(request[1]).getQueryParameter("client");
+                    if (key == null || !key.matches("[a-f0-9]{24}")) throw new BadRequest(400, "消息身份无效");
+                    String owner = "client:" + key;
+                    if ("GET".equals(method)) sendJson(output, 200, messageState(owner));
+                    else {
+                        int count = bodySize(headers, 65536);
+                        ByteArrayOutputStream body = new ByteArrayOutputStream(count);
+                        copy(input, body, count);
+                        JSONObject data = new JSONObject(body.toString("UTF-8"));
+                        Object text = data.opt("text");
+                        if (!(text instanceof String)) throw new BadRequest(400, "消息格式无效");
+                        Message message = addMessage(owner, data.optString("id", ""), (String) text,
+                                client.getInetAddress().getHostAddress());
+                        sendJson(output, 200, new JSONObject().put("message", messageView(message, owner)));
+                    }
+                    return;
+                }
                 if ("/upload".equals(operation) && "POST".equals(method)) {
                     int count = bodySize(headers, 65536);
                     ByteArrayOutputStream body = new ByteArrayOutputStream(count);
@@ -321,10 +390,11 @@ final class PhoneShareServer implements AutoCloseable {
         }
     }
 
-    private JSONObject state() throws JSONException {
+    private synchronized JSONObject state() throws JSONException {
         JSONArray rows = new JSONArray();
         for (Entry file : entries()) rows.put(view(file));
-        return new JSONObject().put("active", active).put("linked", linked()).put("peer", "另一台手机").put("files", rows);
+        return new JSONObject().put("active", active).put("linked", linked()).put("peer", "另一台手机").put("files", rows)
+                .put("messageCount", active ? messages.size() : 0);
     }
 
     private JSONObject view(Entry file) throws JSONException {
@@ -412,6 +482,7 @@ final class PhoneShareServer implements AutoCloseable {
 
     void end() {
         stopAcceptingTransfers();
+        synchronized (this) { messages.clear(); }
         for (Entry entry : entries()) {
             if (entry.stage != null) synchronized (entry) {
                 if (!"done".equals(entry.status)) entry.stage.delete();

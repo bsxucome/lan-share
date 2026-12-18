@@ -194,12 +194,44 @@ function state(active, admin) {
     linked: Boolean(active && Date.now() - active.lastSeen < 10500),
     url: admin ? active?.url : undefined,
     files: files.map(fileView),
+    messageCount: active && !active.closing ? active.messages.size : 0,
     inbox: admin ? inbox : undefined,
     addresses: admin ? interfaces() : undefined,
     version: admin ? appVersion : undefined,
     canUpdate: admin ? desktopWindow : undefined,
     receiveMode: admin ? receiveMode : undefined,
   };
+}
+
+function messageOwner(req, admin) {
+  if (admin) return "host";
+  const client = new URL(req.url, "http://localhost").searchParams.get("client");
+  if (!/^[a-f0-9]{24}$/.test(client || "")) throw new RequestError(400, "消息身份无效");
+  return "client:" + client;
+}
+
+function messageView(message, owner) {
+  return {id: message.id, text: message.text, ip: message.ip, own: message.owner === owner};
+}
+
+async function sendMessage(active, req, admin, owner) {
+  const {id, text} = await readJson(req) || {};
+  stillActive(active);
+  if (!/^[a-f0-9]{24}$/.test(typeof id === "string" ? id : "") ||
+    typeof text !== "string" || !text.trim() || text.length > 4000) {
+    throw new RequestError(400, "请输入不超过 4000 字的文本消息");
+  }
+  const key = `${owner}:${id}`;
+  const existing = active.messages.get(key);
+  if (existing) {
+    if (existing.text !== text) throw new RequestError(409, "消息编号已使用");
+    return messageView(existing, owner);
+  }
+  if (active.messages.size >= 1000) throw new RequestError(429, "本次分享的消息已满，请重新开启分享");
+  const message = {id: randomBytes(16).toString("hex"), owner, text,
+    ip: admin ? active.adapter.address : req.socket.remoteAddress.replace(/^::ffff:/, "")};
+  active.messages.set(key, message);
+  return messageView(message, owner);
 }
 
 function stillActive(active) {
@@ -218,7 +250,7 @@ async function beginShare(address) {
     temp = await fsp.mkdtemp(path.join(inbox, ".未完成-"));
     const active = {
       key: randomBytes(24).toString("hex"),
-      adapter, temp, files: new Map(), uploads: new Map(), pending: new Set(), lastSeen: 0, closing: false,
+      adapter, temp, files: new Map(), uploads: new Map(), messages: new Map(), pending: new Set(), lastSeen: 0, closing: false,
     };
     active.server = listener((req, res) => lanRequest(active, req, res));
     await bind(active.server, 0, adapter.address);
@@ -244,6 +276,7 @@ async function endShare() {
     const finalState = {...state(active, false), active: false, linked: false};
     active.files.clear();
     active.uploads.clear();
+    active.messages.clear();
     return finalState;
   });
   try {
@@ -629,6 +662,11 @@ async function api(active, admin, route, req, res) {
   }
   if (!active) throw new RequestError(410, "分享未开启");
   stillActive(active);
+  if (route === "/messages" && (method === "GET" || method === "POST")) {
+    const owner = messageOwner(req, admin);
+    if (method === "GET") return json(res, 200, {messages: [...active.messages.values()].map(message => messageView(message, owner))});
+    return json(res, 200, {message: await sendMessage(active, req, admin, owner)});
+  }
   const incoming = admin && method === "POST" && /^\/incoming\/([a-f0-9]{32})\/(accept|reject)$/.exec(route);
   if (incoming) return json(res, 200, await tracked(active, decideIncoming(active, incoming[1], incoming[2] === "accept")));
   const reveal = admin && method === "POST" && /^\/reveal\/([a-f0-9]{32})$/.exec(route);

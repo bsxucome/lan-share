@@ -10,15 +10,22 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Handler;
+import android.text.Editable;
+import android.text.InputFilter;
+import android.text.InputType;
+import android.text.TextWatcher;
 import android.text.format.Formatter;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
+import java.io.IOException;
 import com.google.zxing.BarcodeFormat;
 import com.google.zxing.WriterException;
 import com.google.zxing.common.BitMatrix;
@@ -43,6 +50,12 @@ final class PhoneHostView extends LinearLayout {
     private boolean code = true;
     private boolean joined;
     private boolean sending;
+    private boolean messaging;
+    private boolean unreadMessages;
+    private int observedMessages;
+    private String messageDraft = "";
+    private Button messageTab;
+    private ScrollView messageScroll;
     private Button transfers;
     private TextView peer;
     private LinearLayout rows;
@@ -74,6 +87,12 @@ final class PhoneHostView extends LinearLayout {
 
     private void update() {
         boolean online = share.linked();
+        List<PhoneShareServer.Message> messages = share.messages();
+        for (int i = observedMessages; i < messages.size(); i++) {
+            if (!messages.get(i).fromHost() && (code || !messaging)) unreadMessages = true;
+        }
+        observedMessages = messages.size();
+        if (!code && messaging) unreadMessages = false;
         if (online && !joined) {
             joined = true;
             showTransfers();
@@ -84,6 +103,7 @@ final class PhoneHostView extends LinearLayout {
             String status = online ? share.peer() + "  ·  已连接" : "等待连接";
             if (!status.contentEquals(peer.getText())) peer.setText(status);
             updateRows();
+            styleMessageTab();
         }
         updates.postDelayed(tick, 650);
     }
@@ -205,7 +225,7 @@ final class PhoneHostView extends LinearLayout {
     private void showTransfers() {
         code = false;
         removeAllViews();
-        FrameLayout bar = header("文件传输");
+        FrameLayout bar = header(messaging ? "消息" : "文件传输");
         Button qr = button("连接码", false, this::showCode);
         FrameLayout.LayoutParams qrSpace = new FrameLayout.LayoutParams(-2, dp(44), Gravity.END | Gravity.CENTER_VERTICAL);
         qrSpace.rightMargin = dp(12);
@@ -220,13 +240,18 @@ final class PhoneHostView extends LinearLayout {
         addView(peer, peerSpace);
 
         LinearLayout tabs = new LinearLayout(getContext());
-        Button receive = button("接收", !sending, () -> { sending = false; showTransfers(); });
-        Button send = button("发送", sending, () -> { sending = true; showTransfers(); });
+        Button receive = button("接收", !sending && !messaging, () -> { messaging = false; sending = false; showTransfers(); });
+        Button send = button("发送", sending && !messaging, () -> { messaging = false; sending = true; showTransfers(); });
         LayoutParams receiveSpace = new LayoutParams(-2, -2);
         receiveSpace.rightMargin = dp(6);
         tabs.addView(receive, receiveSpace);
         tabs.addView(send);
-        if (!sending) {
+        messageTab = button("消息", messaging, () -> { messaging = true; unreadMessages = false; showTransfers(); });
+        LayoutParams messageSpace = new LayoutParams(-2, -2);
+        messageSpace.leftMargin = dp(6);
+        tabs.addView(messageTab, messageSpace);
+        styleMessageTab();
+        if (!sending && !messaging) {
             View spacer = new View(getContext());
             tabs.addView(spacer, new LayoutParams(0, 0, 1));
             tabs.addView(button("下载记录", false, downloads));
@@ -241,6 +266,10 @@ final class PhoneHostView extends LinearLayout {
         rows.setPadding(dp(16), 0, dp(16), dp(10));
         scroll.addView(rows, new ScrollView.LayoutParams(-1, -2));
         addView(scroll, new LayoutParams(-1, 0, 1));
+        if (messaging) {
+            messageScroll = scroll;
+            showMessageComposer();
+        }
         Button stop = button("结束分享", false, end);
         LayoutParams stopSpace = new LayoutParams(-2, -2);
         stopSpace.gravity = Gravity.CENTER;
@@ -251,6 +280,7 @@ final class PhoneHostView extends LinearLayout {
     }
 
     private void updateRows() {
+        if (messaging) { updateMessages(); return; }
         List<PhoneShareServer.Entry> items = share.entries();
         StringBuilder signature = new StringBuilder(sending ? "send" : "receive");
         for (PhoneShareServer.Entry row : items) {
@@ -291,6 +321,108 @@ final class PhoneHostView extends LinearLayout {
             empty.setGravity(Gravity.CENTER);
             rows.addView(empty, new LayoutParams(-1, dp(74)));
         }
+    }
+
+    private void styleMessageTab() {
+        if (messageTab == null) return;
+        GradientDrawable dot = block(ACCENT, 4, false);
+        dot.setBounds(0, 0, dp(6), dp(6));
+        messageTab.setCompoundDrawablePadding(dp(4));
+        messageTab.setCompoundDrawables(null, null, unreadMessages ? dot : null, null);
+        messageTab.setContentDescription(unreadMessages ? "消息，有未读消息" : "消息");
+    }
+
+    private void showMessageComposer() {
+        LinearLayout composer = new LinearLayout(getContext());
+        composer.setGravity(Gravity.BOTTOM);
+        EditText text = new EditText(getContext());
+        text.setTextSize(16);
+        text.setTextColor(INK);
+        text.setHintTextColor(MUTED);
+        text.setBackground(block(Color.WHITE, 10, true));
+        text.setPadding(dp(11), dp(9), dp(11), dp(9));
+        text.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        text.setFilters(new InputFilter[]{new InputFilter.LengthFilter(4000)});
+        text.setMinLines(2);
+        text.setMaxLines(4);
+        text.setHint("输入或粘贴文本");
+        text.setText(messageDraft);
+        composer.addView(text, new LayoutParams(0, -2, 1));
+        Button send = button("发送", true, () -> {
+            try {
+                share.sendText(text.getText().toString());
+                text.setText("");
+                updateMessages();
+                messageScroll.post(() -> messageScroll.scrollTo(0, rows.getHeight()));
+            } catch (IOException error) { Toast.makeText(getContext(), error.getMessage(), Toast.LENGTH_SHORT).show(); }
+        });
+        send.setEnabled(!messageDraft.trim().isEmpty());
+        LayoutParams sendSpace = new LayoutParams(-2, dp(46));
+        sendSpace.leftMargin = dp(8);
+        composer.addView(send, sendSpace);
+        text.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence value, int start, int before, int count) {
+                messageDraft = value.toString();
+                send.setEnabled(!messageDraft.trim().isEmpty());
+            }
+            @Override public void afterTextChanged(Editable value) {}
+        });
+        LayoutParams space = new LayoutParams(-1, -2);
+        space.setMargins(dp(16), dp(4), dp(16), dp(10));
+        addView(composer, space);
+    }
+
+    private void updateMessages() {
+        List<PhoneShareServer.Message> messages = share.messages();
+        String signature = "messages:" + messages.size();
+        if (signature.equals(rendered)) return;
+        rendered = signature;
+        int scroll = messageScroll.getScrollY();
+        boolean atBottom = rows.getHeight() - scroll - messageScroll.getHeight() < dp(32);
+        rows.removeAllViews();
+        if (messages.isEmpty()) {
+            TextView empty = label("暂无消息", 14, false);
+            empty.setTextColor(MUTED);
+            empty.setGravity(Gravity.CENTER);
+            rows.addView(empty, new LayoutParams(-1, dp(74)));
+        }
+        for (PhoneShareServer.Message message : messages) {
+            boolean own = message.fromHost();
+            LinearLayout row = new LinearLayout(getContext());
+            row.setGravity((own ? Gravity.END : Gravity.START) | Gravity.BOTTOM);
+            LinearLayout content = new LinearLayout(getContext());
+            content.setOrientation(VERTICAL);
+            TextView ip = label(message.ip, 11, false);
+            ip.setTextColor(MUTED);
+            ip.setGravity(own ? Gravity.END : Gravity.START);
+            ip.setPadding(dp(4), 0, dp(4), dp(4));
+            content.addView(ip, new LayoutParams(-1, -2));
+            TextView bubble = label(message.text, 14, false);
+            bubble.setTextIsSelectable(true);
+            bubble.setPadding(dp(12), dp(9), dp(12), dp(9));
+            bubble.setMaxWidth(Math.max(dp(96), getResources().getDisplayMetrics().widthPixels - dp(100)));
+            bubble.setBackground(block(own ? 0xffe4edf5 : 0xffe9edf1, 11, false));
+            content.addView(bubble, new LayoutParams(-2, -2));
+            ImageView copy = new ImageView(getContext());
+            copy.setImageResource(R.drawable.ic_copy_message);
+            copy.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            copy.setContentDescription("复制消息");
+            copy.setBackground(new RippleDrawable(ColorStateList.valueOf(0x25233d52), null, block(Color.WHITE, 8, false)));
+            copy.setOnClickListener(v -> {
+                ClipboardManager clipboard = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+                clipboard.setPrimaryClip(ClipData.newPlainText("局域网消息", message.text));
+                Toast.makeText(getContext(), "已复制", Toast.LENGTH_SHORT).show();
+            });
+            copy.setFocusable(true);
+            LayoutParams copySpace = new LayoutParams(dp(44), dp(44));
+            if (own) { row.addView(copy, copySpace); row.addView(content, new LayoutParams(-2, -2)); }
+            else { row.addView(content, new LayoutParams(-2, -2)); row.addView(copy, copySpace); }
+            LayoutParams rowSpace = new LayoutParams(-1, -2);
+            rowSpace.topMargin = dp(12);
+            rows.addView(row, rowSpace);
+        }
+        messageScroll.post(() -> messageScroll.scrollTo(0, atBottom ? rows.getHeight() : scroll));
     }
 
     private static int percent(PhoneShareServer.Entry entry) {

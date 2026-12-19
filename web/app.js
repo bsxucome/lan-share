@@ -10,10 +10,10 @@
   const android = mobile && navigator.userAgent.includes("LanShareAndroid/");
   const nativeDownloads = android && navigator.userAgent.includes("LanShareNativeDownloads/1");
   const nativeReconnect = android && navigator.userAgent.includes("LanShareNativeReconnect/1");
+  const nativeLeave = android && navigator.userAgent.includes("LanShareNativeLeave/1");
+  const announcedHost = navigator.userAgent.match(/LanShareHostName\/([^\s]+)/)?.[1];
   const nativeOpenFiles = android && navigator.userAgent.includes("LanShareNativeOpenFiles/1");
   const nativeMessages = android && navigator.userAgent.includes("LanShareNativeMessages/1");
-  const wifiDirect = android && navigator.userAgent.includes("LanShareWifiDirect/1");
-  const nativeSecure = android && navigator.userAgent.includes("LanShareSecure/1");
   const nativeSentFiles = new Map();
   const localFileToken = /^[0-9a-f]{32}$/;
   const escaped = {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"};
@@ -103,7 +103,10 @@
   let settingsNetworkExpanded = false;
   let homeScroll = 0;
   let homeMessageScroll = 0;
-  let joiningPage = false;
+  let joiningPage = desktopJoinReturn();
+  let guestMenuOpen = false;
+  let guestLeaving = false;
+  let guestLeft = false;
   let joinSearching = false;
   let joinSearchTimer;
   let joinAddressOpen = false;
@@ -134,7 +137,46 @@
   let viewportWidth = 0;
   host.classList.toggle("mobile", mobile);
   host.classList.toggle("desktop-guest", desktopGuest);
-  document.documentElement.classList.toggle("desktop-mode", !mobile);
+  document.documentElement.classList.toggle("desktop-mode", !mobile || desktopGuest);
+
+  function desktopJoinReturn() {
+    if (mobile || !sessionStorage.getItem("lan-share-return-to-join")) return false;
+    sessionStorage.removeItem("lan-share-return-to-join");
+    return true;
+  }
+
+  function sharingDeviceName() {
+    const name = current.hostName?.trim();
+    let fallback = "";
+    try { if (announcedHost) fallback = decodeURIComponent(announcedHost); } catch {}
+    return name || fallback || (current.peer ? "安卓手机" : "Windows 电脑");
+  }
+
+  function guestControls(downloads) {
+    if (desktopGuest) return downloads;
+    const name = safe(sharingDeviceName());
+    const connected = current.active && !networkDown && !terminal;
+    return `<div class="guest-menu-anchor">
+      <button type="button" class="session-state guest-device-button${connected ? " connected" : ""}" data-action="guest-menu" data-value=""
+        aria-controls="guest-menu" aria-expanded="false" aria-label="分享设备：${name}"><i class="guest-status-dot" aria-hidden="true"></i>
+        <span>${name}</span>${icon("down")}</button>
+      <div class="guest-menu" id="guest-menu" hidden>
+        <div class="guest-menu-heading"><span>${connected ? "当前分享来自" : "上次分享来自"}</span><strong>${name}</strong></div>
+        ${button("下载记录","downloads",{type:"guest-menu-item",glyph:"folder"})}
+        ${!guestLeft ? button("退出分享","guest-leave",{type:"guest-menu-item guest-menu-leave",glyph:"end"}) : ""}
+      </div></div>`;
+  }
+
+  function setGuestMenu(open, returnFocus = false) {
+    const control = host.querySelector(".guest-device-button");
+    const menu = host.querySelector("#guest-menu");
+    guestMenuOpen = Boolean(open && menu);
+    if (control && menu) {
+      menu.hidden = !guestMenuOpen;
+      control.setAttribute("aria-expanded",String(guestMenuOpen));
+      if (returnFocus) control.focus({preventScroll:true});
+    }
+  }
 
   function randomKey() {
     return Array.from(crypto.getRandomValues(new Uint8Array(12)), byte => byte.toString(16).padStart(2, "0")).join("");
@@ -747,25 +789,30 @@
     const files = current.files.filter(file => file.kind === (receive ? "out" : "in"));
     const pending = current.files.filter(wantedDownload);
     const badge = pending.length ? `<span class="count" aria-label="${pending.length} 个待接收">${pending.length}</span>` : "";
-    const downloads = !android || nativeDownloads ? button("下载记录","downloads",{type:"quiet",glyph:"folder",iconOnly:true}) : "";
+    const downloads = desktopGuest ? button("接收目录","join-folder",{type:"quiet",glyph:"folder",iconOnly:true}) :
+      !android || nativeDownloads ? button("下载记录","downloads",{type:"quiet",glyph:"folder",iconOnly:true}) : "";
     const header = receivedState && (!terminal || current.files.length) ? `<header class="phone-toolbar"><div class="phone-toolbar-inner">
       <div class="tabs" role="group" aria-label="收发文件">
         ${button("接收" + badge,"tab",{value:"receive",pressed:receive})}
         ${button("发送","tab",{value:"send",pressed:tab === "send"})}
         ${Number.isSafeInteger(current.messageCount) ? messageTab() : ""}
       </div>
-      <div class="session-tools">${receive ? downloads : ""}${!unavailable && current.active ? `<button type="button" class="session-state" data-action="connection" data-value="" aria-label="查看连接与昵称">${icon("wifi")}${wifiDirect ? "Wi-Fi" : "已连接"}${icon("down")}</button>` : ""}</div>
+      <div class="session-tools">${guestControls(receive ? downloads : "")}</div>
     </div></header>` : `<header class="chrome"><div class="chrome-inner">${appTitle}${downloads}</div></header>`;
     const device = current.peer || desktopGuest ? "对方设备" : "电脑";
-    const title = sessionEnded ? device + "已结束分享" : terminal ? "连接码已失效" : "暂时连不上" + device;
+    const title = guestLeft ? "已退出分享" : sessionEnded ? device + "已结束分享" : terminal ? "连接码已失效" : "暂时连不上" + device;
     const help = terminal ? "请扫描" + device + "上的新连接码" : nativeReconnect ? "正在重试连接…" : device + "重新开启分享后，请扫新码";
     const status = unavailable ? `<section class="session-message" aria-labelledby="session-message-title">
           <h2 id="session-message-title" tabindex="-1">${title}</h2>
-          ${nativeReconnect ? `${networkDown ? `<p>${help}</p>` : ""}${button("重新连接","reconnect",{type:"primary",glyph:"qr"})}` : `<p>${help}</p>`}
+          ${guestLeft ? button("下载记录","downloads",{type:"quiet",glyph:"folder"}) : nativeReconnect ? `${networkDown ? `<p>${help}</p>` : ""}${button("重新连接","reconnect",{type:"primary",glyph:"qr"})}` : `<p>${help}</p>`}
         </section>` : "";
     const showTransfers = receivedState && (!terminal || current.files.length > 0);
     const empty = receive ? unavailable ? "暂无接收记录" : "暂无待接收文件" : "暂无发送记录";
-    const desktopBar = desktopGuest ? `<header class="chrome"><div class="chrome-inner">${appTitle}${button("断开连接","desktop-leave",{type:"quiet",glyph:"end"})}</div></header>` : "";
+    const desktopBar = desktopGuest ? `<header class="chrome"><div class="chrome-inner">${appTitle}</div></header>` : "";
+    const connected = current.active && !unavailable;
+    const desktopFooter = desktopGuest ? `<footer class="guest-footer"><div><span class="guest-footer-state${connected ? " connected" : ""}">
+      <i class="guest-status-dot" aria-hidden="true"></i>${connected ? "已连接" : "已断开"} · ${safe(sharingDeviceName())}</span>
+      ${button("退出分享","guest-leave",{type:"quiet guest-footer-leave"})}</div></footer>` : "";
     return `${desktopBar}${header}
     <div class="body">
         ${status}
@@ -775,7 +822,7 @@
           ${unavailable || receive ? "" : button("选择文件","select",{type:"primary send-mobile",glyph:"upload"})}
           ${list(files,empty)}
         </section>` : ""}
-    </div>`;
+    </div>${desktopFooter}`;
   }
 
   function resizeMessageEditor(input) {
@@ -820,7 +867,7 @@
   }
 
   function render() {
-    const next = JSON.stringify([receivedState, terminal, sessionEnded, networkDown, current.active, current.linked, current.url, current.peer, current.devices, devicesOpen,
+    const next = JSON.stringify([receivedState, terminal, sessionEnded, guestLeft, networkDown, current.active, current.linked, current.url, current.peer, current.hostName, current.devices, devicesOpen,
       current.addresses, current.canUpdate, availableUpdate?.latest, qrOpen, tab, choosingNative, [...downloadClicks.keys()], [...nativeSentFiles], [...desktopReceived],
       current.messageCount, messageList.map(message => message.id), unreadMessages, messageSending, messageNickname,
       current.discovery, current.nickname, current.qrAvailable, joinOptionsOpen, discoveryGuideOpen, joiningPage, joinSearching, joinAddressOpen, joinAddressError, joinAddressSending,
@@ -835,12 +882,13 @@
       const oldScroll = oldMessages?.scrollTop || 0;
       const bottom = !oldMessages || oldMessages.scrollHeight - oldScroll - oldMessages.clientHeight < 30;
       // Preserve the actual editor and its input connection while incoming messages or file state change.
-      if (mobile && tab === "messages" && oldMessages && !networkDown && !terminal && current.active && host.querySelector(".session-state")) {
+      if (mobile && tab === "messages" && oldMessages && !networkDown && !terminal && current.active && host.querySelector(".phone-toolbar")) {
         const snapshot = document.createElement("template");
         snapshot.innerHTML = mobileView();
         const incomingHeader = snapshot.content.querySelector(".phone-toolbar");
         const header = host.querySelector(".phone-toolbar");
         if (header && incomingHeader && header.innerHTML !== incomingHeader.innerHTML) header.replaceWith(incomingHeader);
+        setGuestMenu(guestMenuOpen);
         const incomingList = snapshot.content.querySelector(".message-list");
         if (incomingList && oldMessages.innerHTML !== incomingList.innerHTML) oldMessages.innerHTML = incomingList.innerHTML;
         const editor = host.querySelector("#message-text");
@@ -858,6 +906,7 @@
       const address = document.getElementById("adapter");
       const previousAddress = address && address.value;
       host.innerHTML = mobile ? mobileView() : desktopView();
+      setGuestMenu(guestMenuOpen);
       updateMessageViewport();
       host.setAttribute("aria-busy", "false");
       const selector = document.getElementById("adapter");
@@ -895,11 +944,12 @@
   }
 
   async function poll() {
-    if (polling || terminal) return;
+    if (polling || terminal || guestLeaving) return;
     polling = true;
     try {
       const route = mobile ? "/state?" + new URLSearchParams({client:messageClient,kind:deviceKind,nickname:messageNickname}) : "/state";
       const next = await api(route);
+      if (guestLeaving || guestLeft) return;
       if (!mobile && next.guestPath) { location.replace(next.guestPath); return; }
       if (current.linked !== next.linked && next.linked || current.shareId !== next.shareId) qrOpen = null;
       if (current.shareId !== next.shareId) joinOptionsOpen = discoveryGuideOpen = false;
@@ -1103,6 +1153,30 @@
     if (!response.ok) throw Error(result.error || "操作失败");
     return result;
   }
+
+  function guestHasTransfers() {
+    return Boolean(downloadClicks.size || [...jobByKey.values()].some(job => job.running || job.waiting));
+  }
+
+  async function leaveGuest() {
+    if (guestLeaving) return;
+    guestLeaving = true;
+    try {
+      if (desktopGuest) {
+        await desktopCommand("/join/leave",{client:messageClient});
+        sessionStorage.setItem("lan-share-return-to-join","1");
+        location.replace("/");
+      } else {
+        try { await fetch(prefix+"/api/leave?client="+messageClient,{method:"POST",signal:AbortSignal.timeout(2500)}); } catch {}
+        guestLeft = terminal = true;
+        downloadClicks.clear();
+        current = {...current,active:false,files:[]};
+        syncMessageSession(current);
+        if (dialog.open) dialog.close();
+        render();
+      }
+    } finally { guestLeaving = false; }
+  }
   async function requestDownload(id) {
     if (terminal) return;
     if (networkDown) return showNotice("等待电脑重新连接");
@@ -1172,13 +1246,19 @@
         joinAddressError = "";
         render();
         return host.querySelector(joinAddressOpen ? "#join-url" : ".join-address-toggle")?.focus({preventScroll:true});
-      case "desktop-leave":
-        if (downloadClicks.size || jobByKey.size) return dialogView("断开连接？","<p>未完成的传输将停止。</p>",
-          button("取消","close")+button("断开连接","desktop-leave-confirm",{type:"primary"}));
-        return handle("desktop-leave-confirm");
-      case "desktop-leave-confirm":
-        await desktopCommand("/join/leave");
-        return location.replace("/");
+      case "guest-menu":
+        return setGuestMenu(!guestMenuOpen);
+      case "guest-leave":
+        setGuestMenu(false,true);
+        if (nativeLeave) {
+          location.href = prefix + "/leave?upload=" + ([...jobByKey.values()].some(job => job.running || job.waiting) ? "1" : "0");
+          return;
+        }
+        if (guestHasTransfers()) return dialogView("退出分享？","<p>未完成的传输将停止，已保存的文件会保留。</p>",
+          button("继续传输","close")+button("退出分享","guest-leave-confirm",{type:"danger"}),!desktopGuest);
+        return leaveGuest();
+      case "guest-leave-confirm":
+        return leaveGuest();
       case "join-folder":
         return desktopCommand("/folder");
       case "discovery-prompt":
@@ -1352,6 +1432,7 @@
         await api("/reveal/" + value,"POST",{});
         return showNotice("已在资源管理器中定位文件");
       case "downloads": {
+        setGuestMenu(false,true);
         if (nativeDownloads) {
           location.href = prefix + "/downloads";
           return;
@@ -1371,10 +1452,6 @@
         return render();
       case "message-send":
         return sendText();
-      case "connection": {
-        const ip = current.hostIp || (!wifiDirect ? location.hostname : "");
-        return dialogView("连接详情",`<div class="connection-detail"><span class="tile">${icon(current.peer ? "phone" : "monitor")}</span><div><strong>${safe(current.peer || "我的电脑")}</strong>${ip ? `<span class="connection-ip">${safe(ip)}</span>` : ""}</div><span class="connection-mode">${nativeSecure ? "加密直连" : wifiDirect ? "Wi-Fi 直连" : "已连接"}</span></div><button type="button" class="connection-nickname" data-action="nickname" data-value=""><span>我的昵称</span><span>${safe(messageNickname || "自动分配")}${icon("chevron")}</span></button>`,"",true);
-      }
       case "nickname": {
         dialogView(mobile ? "我的昵称" : "设备昵称",`<input id="message-nickname" aria-label="设备昵称" maxlength="24" value="${safe(messageNickname)}" placeholder="自动分配昵称">`,(mobile ? "" : button("取消","close")) + button("保存","save-nickname",{type:"primary"}),mobile);
         if(mobile) dialog.querySelector("#message-nickname").focus();
@@ -1412,6 +1489,7 @@
   }
 
   document.addEventListener("click", async event => {
+    if (guestMenuOpen && !event.target.closest(".guest-menu-anchor")) setGuestMenu(false);
     const control = event.target.closest("button[data-action]");
     if (!control || control.disabled) return;
     control.disabled = true;
@@ -1482,6 +1560,11 @@
     if (mobile && document.activeElement?.id === "message-text" && event.target.closest('[data-action="message-send"]')) event.preventDefault();
   });
   host.addEventListener("keydown", event => {
+    if (event.key === "Escape" && guestMenuOpen) {
+      event.preventDefault();
+      setGuestMenu(false,true);
+      return;
+    }
     if (event.target.id === "join-url" && event.key === "Escape" && !event.isComposing) {
       event.preventDefault();
       void handle("join-address");
@@ -1490,6 +1573,11 @@
       event.preventDefault(); void sendText();
     }
   });
+  if (nativeLeave) window.lanShareGuestBack = () => {
+    if (guestMenuOpen) setGuestMenu(false,true);
+    else void handle("guest-leave");
+    return true;
+  };
   settingsPage.addEventListener("keydown", event => {
     if (event.target.id === "settings-nickname" && event.key === "Enter" && !event.isComposing && !settingsSaving) {
       event.preventDefault();

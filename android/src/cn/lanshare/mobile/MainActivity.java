@@ -108,6 +108,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import javax.net.SocketFactory;
 
 @SuppressWarnings("deprecation")
 public final class MainActivity extends Activity {
@@ -141,8 +142,10 @@ public final class MainActivity extends Activity {
     private Camera camera;
     private ValueCallback<Uri[]> chooser;
     private String connection;
-    private String pageConnection;
+    private volatile String pageConnection;
     private volatile String pageOrigin;
+    private String discoveredHostName = "";
+    private boolean guestLeavePending;
     private String lastLink = "";
     private long lastScan;
     private boolean scanning;
@@ -197,6 +200,7 @@ public final class MainActivity extends Activity {
                         FutureTask<Void> connect = new FutureTask<>(() -> {
                                 if(isFinishing() || isDestroyed() || hosted!=null || joinRoot==null || !joinRoot.isShown())throw new IOException("已取消加入");
                                 WifiShareRelay old=secureRoutes.put(link.url,relay);if(old!=null)old.close();
+                                discoveredHostName = link.peer.name;
                                 connection=link.url;showWeb();
                                 return null;
                         });
@@ -964,6 +968,7 @@ public final class MainActivity extends Activity {
             return false;
         }
         connection = "http://" + link.group(1) + ":" + port + link.group(3);
+        discoveredHostName = "";
         lastLink = connection;
         hideAddressKeyboard();
         scanning = false;
@@ -990,11 +995,12 @@ public final class MainActivity extends Activity {
         if(secureRoutes.containsKey(connection)&&shareName.isEmpty())shareName=Build.MODEL;
         web.getSettings().setUserAgentString(web.getSettings().getUserAgentString() +
                 " LanShareAndroid/" + appVersion() + " LanShareNativeDownloads/1 LanShareNativeReconnect/1 LanShareNativeOpenFiles/1 LanShareNativeMessages/1" +
-                " LanShareDeviceId/" + PhoneShareServer.clientId(this) + " LanShareName/" + Uri.encode(shareName));
+                " LanShareNativeLeave/1 LanShareDeviceId/" + PhoneShareServer.clientId(this) + " LanShareName/" + Uri.encode(shareName) +
+                " LanShareHostName/" + Uri.encode(discoveredHostName));
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, false);
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return navigate(request.getUrl());
+                return !request.isForMainFrame() || navigate(request.getUrl());
             }
             @Override public boolean shouldOverrideUrlLoading(WebView view, String url) {
                 return navigate(Uri.parse(url));
@@ -1022,6 +1028,7 @@ public final class MainActivity extends Activity {
                 if (("http".equals(url.getScheme()) || "https".equals(url.getScheme())) && !sameOrigin(url)) {
                     return new WebResourceResponse("text/plain", "utf-8", new ByteArrayInputStream(new byte[0]));
                 }
+                if ("GET".equals(request.getMethod()) && sameOrigin(url)) return bundledWebAsset(url.getPath());
                 return null;
             }
         });
@@ -1059,7 +1066,14 @@ public final class MainActivity extends Activity {
         }
         WifiRoute prior = wifiRoutes.get(requested);
         connector.execute(() -> {
-            WifiRoute wifi = findWifiRoute(requested, prior);
+            WifiRoute selected = findWifiRoute(requested, prior);
+            if (selected == null) {
+                if (prior != null && prior.network == null) selected = prior;
+                else try {
+                    selected = new WifiRoute(null, new WifiShareRelay(new URL(requested), SocketFactory.getDefault()));
+                } catch (IOException ignored) {}
+            }
+            WifiRoute wifi = selected;
             runOnUiThread(() -> {
                 if (web != page) {
                     if (wifi != null && wifi != prior) wifi.relay.close();
@@ -1202,6 +1216,16 @@ public final class MainActivity extends Activity {
         return allowed != null && allowed.equals(target.getScheme() + "://" + target.getEncodedAuthority());
     }
 
+    private WebResourceResponse bundledWebAsset(String path) {
+        String contentType;
+        if ("/app.js".equals(path) || "/qr.js".equals(path)) contentType = "text/javascript";
+        else if ("/app.css".equals(path)) contentType = "text/css";
+        else if ("/icon.svg".equals(path)) contentType = "image/svg+xml";
+        else return null;
+        try { return new WebResourceResponse(contentType, "utf-8", getAssets().open("lan-web-" + path.substring(1))); }
+        catch (IOException error) { return null; }
+    }
+
     private boolean navigate(Uri target) {
         String url = target.toString();
         String session = pageConnection;
@@ -1209,6 +1233,8 @@ public final class MainActivity extends Activity {
         if (session.equals(url)) return false;
         if (url.equals(session + "/reconnect")) {
             web.post(this::returnToPairing);
+        } else if (url.equals(session + "/leave?upload=0") || url.equals(session + "/leave?upload=1")) {
+            askToLeave(web, session, url.endsWith("=1"));
         } else if (url.equals(session + "/downloads")) {
             showDownloads();
         } else if (url.startsWith(session + "/message-nickname#")) {
@@ -1246,7 +1272,7 @@ public final class MainActivity extends Activity {
     }
 
     private void queueDownloads(List<String> urls) {
-        if (urls.isEmpty()) return;
+        if (urls.isEmpty() || guestLeavePending) return;
         if (Build.VERSION.SDK_INT <= 28 &&
                 checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
             pendingDownloads.addAll(urls);
@@ -1257,6 +1283,8 @@ public final class MainActivity extends Activity {
         worker.execute(() -> {
             int accepted = 0;
             for (String url : batch) {
+                String page = pageConnection;
+                if (page == null || !url.startsWith(page + "/api/download/")) break;
                 try {
                     enqueueDownload(url);
                     accepted++;
@@ -1266,6 +1294,73 @@ public final class MainActivity extends Activity {
             }
             final int count = accepted;
             if (count > 0) runOnUiThread(() -> toast("已加入 " + count + " 个下载"));
+        });
+    }
+
+    private List<Long> activeDownloads(String session) {
+        DownloadManager downloads = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+        DownloadManager.Query query = new DownloadManager.Query().setFilterByStatus(
+                DownloadManager.STATUS_PENDING | DownloadManager.STATUS_RUNNING | DownloadManager.STATUS_PAUSED);
+        try (Cursor rows = downloads.query(query)) {
+            if (rows == null) return Collections.emptyList();
+            int source = rows.getColumnIndexOrThrow(DownloadManager.COLUMN_URI);
+            int id = rows.getColumnIndexOrThrow(DownloadManager.COLUMN_ID);
+            List<Long> ids = new ArrayList<>();
+            while (rows.moveToNext()) {
+                String url = rows.getString(source);
+                if (url != null && url.startsWith(session + "/api/download/")) ids.add(rows.getLong(id));
+            }
+            return ids;
+        } catch (RuntimeException error) {
+            return Collections.emptyList();
+        }
+    }
+
+    private void askToLeave(WebView page, String session, boolean uploading) {
+        if (guestLeavePending) return;
+        guestLeavePending = true;
+        worker.execute(() -> {
+            boolean receiving = !activeDownloads(session).isEmpty();
+            runOnUiThread(() -> {
+                if (page != web || !session.equals(pageConnection)) return;
+                if (!uploading && !receiving) {
+                    exitGuest(session);
+                    return;
+                }
+                new android.app.AlertDialog.Builder(this).setTitle("退出分享？")
+                        .setMessage("未完成的传输将停止，已保存的文件会保留。")
+                        .setNegativeButton("继续传输", (dialog, button) -> guestLeavePending = false)
+                        .setOnCancelListener(dialog -> guestLeavePending = false)
+                        .setPositiveButton("退出分享", (dialog, button) -> exitGuest(session)).show();
+            });
+        });
+    }
+
+    private void exitGuest(String session) {
+        WifiShareRelay secure = secureRoutes.remove(connection);
+        WifiRoute wifi = wifiRoutes.remove(connection);
+        String client = PhoneShareServer.clientId(this);
+        connection = null;
+        discoveredHostName = "";
+        lastLink = "";
+        pendingDownloads.clear();
+        showJoin();
+        worker.execute(() -> {
+            try {
+                HttpURLConnection request = (HttpURLConnection) new URL(session + "/api/leave?client=" + client).openConnection(Proxy.NO_PROXY);
+                try {
+                    request.setRequestMethod("POST");
+                    request.setInstanceFollowRedirects(false);
+                    request.setConnectTimeout(1500);
+                    request.setReadTimeout(1500);
+                    request.getResponseCode();
+                } finally { request.disconnect(); }
+            } catch (IOException | RuntimeException ignored) {
+                // The host expires disconnected devices when it cannot receive the leave notification.
+            } finally {
+                if (secure != null) secure.close();
+                if (wifi != null) wifi.relay.close();
+            }
         });
     }
 
@@ -1599,6 +1694,7 @@ public final class MainActivity extends Activity {
 
     private void closeWeb() {
         guestActive = false;
+        guestLeavePending = false;
         pageConnection = null;
         pageOrigin = null;
         pickedSources.clear();
@@ -1694,7 +1790,13 @@ public final class MainActivity extends Activity {
     }
     @Override public void onBackPressed() {
         if(scanning && joinRoot!=null)showJoin();
-        else if ((joinRoot!=null&&joinRoot.isShown()) || (managerRoot!=null&&managerRoot.isShown()) || web != null || scanning || connectionProblem || hostView != null) showHome();
+        else if(web!=null){
+            WebView page = web;
+            page.evaluateJavascript("typeof lanShareGuestBack === 'function' && lanShareGuestBack()", result -> {
+                if (page == web && !"true".equals(result)) showJoin();
+            });
+        }
+        else if ((joinRoot!=null&&joinRoot.isShown()) || (managerRoot!=null&&managerRoot.isShown()) || scanning || connectionProblem || hostView != null) showHome();
         else super.onBackPressed();
     }
     @Override protected void onDestroy() {

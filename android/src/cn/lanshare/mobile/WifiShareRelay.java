@@ -13,8 +13,10 @@ import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.SynchronousQueue;
@@ -37,6 +39,7 @@ final class WifiShareRelay implements AutoCloseable {
             + UUID.randomUUID().toString().replace("-", "");
     private final ThreadPoolExecutor clients = new ThreadPoolExecutor(
             0, 12, 30, TimeUnit.SECONDS, new SynchronousQueue<>());
+    private final Set<Socket> connections = new HashSet<>();
 
     interface Upstream { Socket open() throws IOException; }
 
@@ -66,10 +69,11 @@ final class WifiShareRelay implements AutoCloseable {
     private void acceptClients() {
         while (!listener.isClosed()) {
             try {
-                Socket socket = listener.accept();
+                Socket socket = track(listener.accept());
                 try {
                     clients.execute(() -> forward(socket));
                 } catch (RejectedExecutionException ignored) {
+                    untrack(socket);
                     closeSocket(socket);
                 }
             } catch (IOException ignored) {
@@ -78,7 +82,23 @@ final class WifiShareRelay implements AutoCloseable {
         }
     }
 
+    private Socket track(Socket socket) throws IOException {
+        synchronized (connections) {
+            if (!listener.isClosed()) {
+                connections.add(socket);
+                return socket;
+            }
+        }
+        closeSocket(socket);
+        throw new IOException("Share connection closed");
+    }
+
+    private void untrack(Socket socket) {
+        synchronized (connections) { connections.remove(socket); }
+    }
+
     private void forward(Socket socket) {
+        Socket remoteSocket = null;
         try (Socket client = socket) {
             client.setSoTimeout(15000);
             InputStream request = new BufferedInputStream(client.getInputStream());
@@ -108,7 +128,8 @@ final class WifiShareRelay implements AutoCloseable {
                 return;
             }
             boolean responded = false;
-            try (Socket upstream = secureUpstream == null ? wifiSockets.createSocket() : secureUpstream.open()) {
+            remoteSocket = track(secureUpstream == null ? wifiSockets.createSocket() : secureUpstream.open());
+            try (Socket upstream = remoteSocket) {
                 if (secureUpstream == null) upstream.connect(remote, 3500);
                 upstream.setSoTimeout(30000);
                 OutputStream outgoing = upstream.getOutputStream();
@@ -137,6 +158,9 @@ final class WifiShareRelay implements AutoCloseable {
             if (!responded) reject(response, "502 Bad Gateway");
         } catch (IOException | NumberFormatException ignored) {
             // A canceled WebView request or download needs no reply.
+        } finally {
+            untrack(socket);
+            if (remoteSocket != null) untrack(remoteSocket);
         }
     }
 
@@ -190,5 +214,14 @@ final class WifiShareRelay implements AutoCloseable {
     @Override public void close() {
         try { listener.close(); } catch (IOException ignored) {}
         clients.shutdown();
+        Set<Socket> active;
+        synchronized (connections) {
+            active = new HashSet<>(connections);
+            connections.clear();
+        }
+        if (active.isEmpty()) return;
+        Thread disconnect = new Thread(() -> active.forEach(WifiShareRelay::closeSocket), "LanShare-Disconnect");
+        disconnect.setDaemon(true);
+        disconnect.start();
     }
 }

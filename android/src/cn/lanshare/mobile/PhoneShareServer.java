@@ -190,6 +190,15 @@ final class PhoneShareServer implements AutoCloseable {
         }
     }
 
+    private synchronized void removePeer(Uri request, String ip, PeerIdentity securePeer) throws BadRequest {
+        String client = request.getQueryParameter("client");
+        if (client == null || !client.matches("[a-f0-9]{24}")) throw new BadRequest(400, "连接身份无效");
+        String owner = securePeer == null ? "client:" + client : "native:" + securePeer.id;
+        Peer device = peers.get(owner);
+        if (securePeer != null || device != null && device.ip.equals(ip)) peers.remove(owner);
+        if (peers.isEmpty()) lastSeen = 0;
+    }
+
     synchronized List<Entry> entries() {
         List<Entry> records = new ArrayList<>(files.values());
         Collections.reverse(records);
@@ -329,6 +338,11 @@ final class PhoneShareServer implements AutoCloseable {
                 return;
             }
             try {
+                if ("/leave".equals(operation) && "POST".equals(method)) {
+                    removePeer(Uri.parse(request[1]), peerIp, securePeer);
+                    sendJson(output, 200, new JSONObject().put("left", true));
+                    return;
+                }
                 if ("/messages".equals(operation) && ("GET".equals(method) || "POST".equals(method))) {
                     String key = Uri.parse(request[1]).getQueryParameter("client");
                     if (key == null || !key.matches("[a-f0-9]{24}")) throw new BadRequest(400, "消息身份无效");
@@ -511,7 +525,10 @@ final class PhoneShareServer implements AutoCloseable {
     private synchronized JSONObject state() throws JSONException {
         JSONArray rows = new JSONArray();
         for (Entry file : entries()) rows.put(view(file));
+        String hostName = nickname(app).trim();
+        if (hostName.isEmpty()) hostName = android.os.Build.MODEL;
         return new JSONObject().put("active", active).put("linked", linked()).put("peer", "另一台手机").put("files", rows)
+                .put("hostName", hostName.isEmpty() ? "安卓手机" : hostName)
                 .put("hostIp", address.getHostAddress())
                 .put("messageCount", active ? messages.size() : 0);
     }

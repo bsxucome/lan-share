@@ -438,6 +438,35 @@ html.message-mode, html.message-mode body { height: 100%; overflow: hidden; }
 }
 .desktop-guest .phone-toolbar-inner, #app.desktop-guest > .body { width: min(100%, 920px); max-width: 920px; margin-inline: auto; }
 .desktop-guest .phone-toolbar { position: static; }
+.guest-menu-anchor { position: relative; }
+.guest-device-button { border: 1px solid var(--line); background: var(--surface); color: var(--ink); gap: 6px; padding: 0 9px; min-height: 40px; }
+.guest-device-button span { max-width: 8em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.guest-status-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--muted); }
+.guest-device-button.connected .guest-status-dot, .guest-footer .connected .guest-status-dot { background: var(--mobile-green); }
+.guest-device-button .icon { width: 12px; height: 12px; }
+.guest-device-button[aria-expanded="true"] { background: var(--tint); }
+.guest-device-button[aria-expanded="true"] .icon { transform: rotate(180deg); }
+.guest-menu {
+  position: absolute; z-index: 8; inset: calc(100% + 13px) 0 auto auto; width: min(235px, calc(100vw - 26px));
+  background: var(--surface); color: var(--ink); border: 1px solid var(--line);
+  border-radius: 15px; padding: 4px 5px; box-shadow: 0 2px 5px #132a4610, 0 13px 35px #142c4930;
+}
+.guest-menu-heading { display: grid; gap: 2px; margin: 0 5px 3px; padding: 9px 9px 10px; border-bottom: 1px solid var(--line); }
+.guest-menu-heading span { font-size: .75rem; color: var(--muted); }
+.guest-menu-heading strong { font-size: 1.125rem; line-height: 1.35; overflow-wrap: anywhere; }
+.guest-menu-item { display: flex; justify-content: flex-start; width: 100%; gap: 8px; min-height: 44px; text-align: left; border: 0; background: transparent; font-size: .875rem; padding-inline: 13px; }
+.guest-menu-item .icon { width: 17px; height: 17px; }
+.guest-menu-item:not(.guest-menu-leave)::after { content: ""; width: 6px; height: 6px; margin-inline-start: auto; border-block-start: 1px solid var(--muted); border-inline-end: 1px solid var(--muted); transform: rotate(45deg); }
+.guest-menu-leave { color: var(--exit-ink, #913f45); }
+dialog button.danger { background: #923b42; border-color: #923b42; color: #fff; }
+.guest-footer { margin-top: auto; flex: none; background: var(--surface); border-top: 1px solid var(--line); }
+.guest-footer > div { max-width: 920px; margin-inline: auto; display: flex; align-items: center; gap: 9px; padding-inline: 16px; min-height: 46px; }
+.guest-footer-state { display: inline-flex; align-items: center; gap: 8px; overflow-wrap: anywhere; min-width: 0; font-size: .8125rem; color: var(--muted); }
+.guest-footer-leave { flex: none; min-height: 35px; padding-inline: 9px; font-size: .8125rem; }
+.guest-footer-state::after { content: ""; flex: none; width: 1px; height: 15px; background: var(--line); margin-inline-start: 2px; }
+@media (prefers-color-scheme: dark) { #app.mobile { --exit-ink: #f2a5ad; } }
+@media (hover: hover) { .guest-menu-item:hover { background: var(--tint); } }
+@media (max-width: 360px) { .guest-device-button span { max-width: 6em; } }
 .pairing-peer { display: flex; gap: 12px; align-items: center; margin: 17px 0 15px; }
 .pairing-peer .tile { width: 46px; height: 46px; border-radius: 11px; }
 .pairing-peer strong { font-size: 1rem; }

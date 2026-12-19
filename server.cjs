@@ -176,10 +176,39 @@ function openJoinedShare(url, peer, transport) {
   joinedShare = {url,peer,transport,path:"/j/"+randomBytes(24).toString("hex"),requests:new Set()};
 }
 
-function leaveJoinedShare() {
+async function leaveJoinedShare(client) {
   const share = joinedShare;
   joinedShare = null;
   for (const request of share?.requests || []) request.destroy();
+  if (!share || !/^[a-f0-9]{24}$/.test(client || "")) return;
+  const deadline = AbortSignal.timeout(2500);
+  let socket;
+  try {
+    // A host that does not support explicit leave will still age out the device.
+    if (share.transport) {
+      const connecting = share.transport();
+      socket = await new Promise((resolve,reject) => {
+        deadline.addEventListener("abort",() => reject(deadline.reason),{once:true});
+        connecting.then(connected => {
+          if (deadline.aborted) connected.destroy();
+          else resolve(connected);
+        },reject);
+      });
+    }
+    await new Promise((resolve,reject) => {
+      const request = requestJoinedShare(share,"/leave?client="+client,"POST",{},response => {
+        response.resume();
+        response.once("end",resolve);
+        response.once("error",reject);
+      },socket);
+      request.once("close",resolve);
+      request.once("error",reject);
+      if (deadline.aborted) request.destroy();
+      else deadline.addEventListener("abort",() => request.destroy(),{once:true});
+      if (!request.destroyed) request.end();
+    });
+  } catch {}
+  finally { socket?.destroy(); }
 }
 
 const forwardedRequestHeaders = ["content-type","content-length","range","x-file-offset"];
@@ -244,6 +273,7 @@ async function joinedRequest(share, req, res, route) {
   if (!route.startsWith(share.path+"/api/") || !(
     ((method === "GET" || method === "POST") && operation === "/messages") ||
     (method === "GET" && operation === "/state") ||
+    (method === "POST" && operation === "/leave") ||
     (method === "POST" && operation === "/upload") ||
     (method === "PUT" && /^\/upload\/[a-f0-9]{32}$/.test(operation)) ||
     (["GET","HEAD"].includes(method) && /^\/download\/[a-f0-9]{32}$/.test(operation))
@@ -435,6 +465,7 @@ function state(active, admin) {
     guestPath: admin ? joinedShare?.path : undefined,
     qrAvailable: admin ? Boolean(active && (!active.secure || active.publicUrl)) : undefined,
     hostIp: !admin && active ? active.adapter.address : undefined,
+    hostName: !admin && active ? settings.nickname?.trim() || "Windows 电脑" : undefined,
     files: files.map(fileView),
     messageCount: active && !active.closing ? active.messages.size : 0,
     devices: admin ? devices : undefined,
@@ -486,6 +517,16 @@ function recordDevice(active, req) {
     sender, name: deviceName(sender, validNickname(nickname) ? nickname : ""),
     ip: securePeer?.ip || req.socket.remoteAddress.replace(/^::ffff:/, ""), kind: deviceKinds.has(kind) ? kind : "browser", lastSeen: Date.now(),
   });
+}
+
+function removeDevice(active, req) {
+  const client = new URL(req.url, "http://localhost").searchParams.get("client");
+  if (!/^[a-f0-9]{24}$/.test(client || "")) throw new RequestError(400,"连接身份无效");
+  const securePeer = active.securePeers.get(req.socket.remotePort);
+  const owner = securePeer ? "native:" + securePeer.id : "client:" + client;
+  const device = active.devices.get(owner);
+  if (securePeer || device?.ip === req.socket.remoteAddress.replace(/^::ffff:/,"")) active.devices.delete(owner);
+  if (!active.devices.size) active.lastSeen = 0;
 }
 
 function messageOwner(active, req, admin) {
@@ -1152,7 +1193,7 @@ async function api(active, admin, route, req, res) {
     return json(res,200,state(null,true));
   }
   if (admin && route === "/join/leave" && method === "POST") {
-    leaveJoinedShare();
+    await leaveJoinedShare((await readJson(req))?.client);
     return json(res,200,state(null,true));
   }
   const receiveGuestFile = admin && method === "POST" && /^\/join\/receive\/([a-f0-9]{32})$/.exec(route);
@@ -1184,6 +1225,10 @@ async function api(active, admin, route, req, res) {
   }
   if (!active) throw new RequestError(410, "分享未开启");
   stillActive(active);
+  if (!admin && route === "/leave" && method === "POST") {
+    removeDevice(active,req);
+    return json(res,200,{left:true});
+  }
   if (route === "/messages" && (method === "GET" || method === "POST")) {
     const owner = messageOwner(active, req, admin);
     if (method === "GET") return json(res, 200, {messages: [...active.messages.values()].map(message => messageView(message, owner))});

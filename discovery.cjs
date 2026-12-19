@@ -130,6 +130,7 @@ class Discovery {
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
     }
+    this.nearbyEnabled = false;
     this.until = 0;
     this.devices = new Map();
     this.grants = new Map();
@@ -202,7 +203,9 @@ class Discovery {
   close() { clearInterval(this.timer); this.stopNetwork(); }
 
   makeDiscoverable(enabled) {
-    this.until = enabled ? Date.now()+300000 : 0;
+    if (!enabled) return this.endHosting();
+    this.nearbyEnabled = true;
+    this.until = Date.now()+300000;
     this.tick();
   }
   setTrustedDiscovery(enabled) {
@@ -213,13 +216,15 @@ class Discovery {
   publicNow() { return Date.now() < this.until; }
 
   endHosting() {
+    this.nearbyEnabled = false;
     this.until = 0;
     if (this.pair && !this.pair.initiator) this.pair.socket.destroy();
   }
   snapshot() {
     const devices = [...this.devices.values()].filter(device => !this.blocked.has(device.id));
     return {
-      mode:this.publicNow() ? "public" : this.mode, visibility:this.mode, until:this.until, ready:Boolean(this.tlsServer && this.udp),
+      mode:this.publicNow() ? "public" : this.nearbyEnabled && this.mode === "trusted" ? "trusted" : "off",
+      visibility:this.mode, until:this.until, ready:Boolean(this.tlsServer && this.udp),
       trusted:[...this.trust.values()].map(item => ({id:item.id,name:item.name,kind:item.kind,ip:item.ip,online:false,...devices.find(d => d.id === item.id)}))
         .map(({cert,lastSeen,port,...item}) => item),
       others:devices.filter(item => !this.trust.has(item.id)).map(({cert,lastSeen,port,...item}) => item),
@@ -235,7 +240,7 @@ class Discovery {
     for (const [id,record] of this.devices) if (now-record.lastSeen > 11000) this.devices.delete(id);
     for (const [id,when] of this.requests) if (now-when > 120000) this.requests.delete(id);
     for (const [id,grant] of this.grants) if (!grant.valid()) this.grants.delete(id);
-    if (!this.udp || !this.tlsServer?.listening || !this.roles.hosting(this.adapter.address)) return;
+    if (!this.nearbyEnabled || !this.udp || !this.tlsServer?.listening || !this.roles.hosting(this.adapter.address)) return;
     const value = {id:this.identity.id,name:this.name() || "我的电脑",kind:"computer",port:this.tlsServer.address().port,time:now,cert:base64(this.identity.certificate.raw)};
     const payload = json(value);
     const send = packet => {try {this.udp.send(json(packet),port,broadcastAddress(this.adapter));} catch {}};
@@ -337,7 +342,7 @@ class Discovery {
     const peer = this.peer(socket);
     const first = await readFrame(socket);
     if (first.op === "data") return this.tunnel(socket,peer.id,first.grant);
-    if (first.op !== "pair" || first.flow !== 2 || this.pair || !this.roles.hosting(this.adapter.address) ||
+    if (first.op !== "pair" || first.flow !== 2 || this.pair || !this.nearbyEnabled || !this.roles.hosting(this.adapter.address) ||
         (!this.publicNow() && (this.mode === "hidden" || !this.trust.has(peer.id))) || !hex(first.id) || !hex(first.commit) ||
         !["phone","computer"].includes(first.kind) || typeof first.name !== "string" || first.name.length > 80) throw Error("连接请求不允许");
     const last = this.requests.get(peer.ip) || 0;

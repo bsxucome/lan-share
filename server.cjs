@@ -1205,8 +1205,6 @@ async function api(active, admin, route, req, res) {
     const started = session;
     await selectDiscoveryAdapter(started.adapter);
     stillActive(started);
-    if (showQr && discovery?.snapshot().ready) discovery.makeDiscoverable(true);
-    else discovery?.tick();
     return json(res, 200, state(started, true));
   }
   if (admin && route === "/qr-enable" && method === "POST") {

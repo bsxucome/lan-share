@@ -123,7 +123,8 @@
   let messageDraft = "";
   let messageAttempt = null;
   let messageSending = false;
-  let unreadMessages = false;
+  let readMessageIds = new Set();
+  let unreadMessages = 0;
   const nativeIdentity = navigator.userAgent.match(/LanShareDeviceId\/([a-f0-9]{24})\b/);
   const messageClient = nativeIdentity?.[1] || (/^[a-f0-9]{24}$/.test(browserKey) ? browserKey : clientKey);
   const deviceKind = android ? "android-app" : /Android/i.test(navigator.userAgent) ? "android-web" : /iPhone|iPad|iPod/i.test(navigator.userAgent) ? "ios" : /Windows|Macintosh|Linux/i.test(navigator.userAgent) ? "computer" : "browser";
@@ -336,8 +337,8 @@
   }
 
   function messageTab() {
-    return button('<span class="message-tab-label">消息' + (unreadMessages ? '<span class="message-unread" role="img" aria-label="有未读消息"></span>' : "") + '</span>',
-      "tab", {value:"messages",pressed:tab === "messages"});
+    const badge = unreadMessages ? `<span class="message-unread" role="img" aria-label="${unreadMessages} 条未读消息">${unreadMessages > 99 ? "99+" : unreadMessages}</span>` : "";
+    return button(`<span class="message-tab-label">消息${badge}</span>`,"tab", {value:"messages",pressed:tab === "messages"});
   }
 
   function messageRows() {
@@ -382,8 +383,25 @@
     messageDraft = "";
     messageAttempt = null;
     messageSending = false;
-    unreadMessages = false;
+    readMessageIds = new Set();
+    unreadMessages = 0;
+    if (key) {
+      try {
+        const checkpoint = JSON.parse(sessionStorage.getItem("lan-share-read-messages"));
+        if (checkpoint?.key === key && Array.isArray(checkpoint.ids)) readMessageIds = new Set(checkpoint.ids);
+      } catch {}
+    }
     if (tab === "messages") tab = mobile ? "receive" : "records";
+  }
+
+  function markMessagesRead() {
+    unreadMessages = 0;
+    const previousCount = readMessageIds.size;
+    for (const message of messageList) if (!message.own) readMessageIds.add(message.id);
+    if (textSession && readMessageIds.size !== previousCount) {
+      try { sessionStorage.setItem("lan-share-read-messages", JSON.stringify({key:textSession, ids:[...readMessageIds]})); }
+      catch {}
+    }
   }
 
   async function refreshMessages(state) {
@@ -391,9 +409,9 @@
     const key = textSession;
     const {messages} = await api("/messages?client=" + messageClient);
     if (!current.active || key !== textSession || !Array.isArray(messages)) return;
-    const known = new Set(messageList.map(message => message.id));
-    if ((tab !== "messages" || document.hidden || !settingsPage.hidden) && messages.some(message => !message.own && !known.has(message.id))) unreadMessages = true;
     messageList = messages;
+    if (tab === "messages" && !document.hidden && settingsPage.hidden) markMessagesRead();
+    else unreadMessages = new Set(messages.filter(message => !message.own && !readMessageIds.has(message.id)).map(message => message.id)).size;
   }
 
   function messageFeedback(text) {
@@ -480,7 +498,7 @@
     const unavailable = !current.addresses.length || !discovery?.ready && Boolean(discovery?.error);
     const searching = joinSearching && !unavailable;
     const title = searching ? "正在查找附近的分享…" : unavailable ? "无法自动查找分享" : "还没找到分享";
-    const help = unavailable ? "可以输入对方的连接地址。" : '请在另一台设备点「开启分享」，或输入对方的连接地址。';
+    const help = unavailable ? "可以输入对方的连接地址。" : '请让分享方开启「附近设备直连」，或输入对方的连接地址。';
     const content = devices.length ? `<div class="join-list" aria-label="找到的分享">${devices.map(device => `
       <button type="button" class="join-row" data-action="discovery-connect" data-value="${safe(device.id)}"${busy ? " disabled" : ""}>
       ${tile(device.kind === "computer" ? "monitor" : "phone")}<span class="discovery-device"><strong>${safe(device.name)}</strong><span>${safe(device.ip)}</span></span>
@@ -507,7 +525,7 @@
   function trustManagerView() {
     const discovery = current.discovery;
     if (!discovery) return '<p class="network-unavailable">自动发现暂不可用</p>';
-    return `<div class="settings-row"><div class="settings-row-main"><h3>信任设备自动发现</h3><p>允许信任设备找到本机已开启的分享</p></div>
+    return `<div class="settings-row"><div class="settings-row-main"><h3>信任设备自动发现</h3><p>附近设备直连开启后，允许信任设备在新设备发现到期后继续加入</p></div>
       ${button(discovery.visibility==="hidden" ? "关闭" : "开启","trusted-visibility",{pressed:discovery.visibility!=="hidden"})}</div>
       <div class="trust-toolbar"><div class="tabs" role="group" aria-label="设备状态">${button("已信任 "+discovery.trusted.length,"trust-tab",{value:"trusted",pressed:trustTab==="trusted"})}${button("已屏蔽 "+discovery.blocked.length,"trust-tab",{value:"blocked",pressed:trustTab==="blocked"})}</div>
       <label class="discovery-search">${icon("search")}<input id="trust-search" type="search" aria-label="搜索管理设备" placeholder="搜索设备" value="${safe(trustQuery)}"></label></div><div id="trust-list"></div>`;
@@ -691,7 +709,7 @@
     settingsPage.replaceChildren();
     trustManagement = false;
     host.hidden = false;
-    if (tab === "messages") unreadMessages = false;
+    if (tab === "messages") markMessagesRead();
     render();
     resizeMessageEditor(host.querySelector("#message-text"));
     const list = host.querySelector(".message-list");
@@ -703,9 +721,10 @@
   function waitingShare() {
     const {discovery, nickname, qrAvailable, url} = current;
     const discoverable = discovery?.mode === "public";
+    const trustedOnly = discovery?.mode === "trusted";
     const guide = !discovery?.ready ? "附近设备发现暂不可用，可以扫码或复制地址加入。"
       : discoverable ? `在另一台设备打开「加入分享」，选择「${safe(nickname || "我的电脑")}」。`
-      : "新设备发现已关闭，可以继续发现或扫码加入。";
+      : trustedOnly ? "新设备发现已到期，信任设备仍可加入。" : "附近设备直连已关闭。";
     return `<section class="flow-card wait-flow" aria-labelledby="scan-heading">
       <h2 id="scan-heading">扫码加入分享</h2><p>两台设备需连接同一局域网</p>
       ${qrAvailable ? qr(url) : button("启用二维码","qr",{glyph:"code"})}
@@ -715,13 +734,15 @@
         <div class="wait-methods">
           <button type="button" class="wait-method" data-action="discovery-guide" data-value=""
             aria-expanded="${discoveryGuideOpen}" aria-controls="wait-discovery-guide">
-            ${icon("devices")}<span><strong>从设备列表加入</strong><small>从附近设备中选择</small></span>${icon(discoveryGuideOpen ? "down" : "chevron")}</button>
+            ${icon("devices")}<span><strong>附近设备直连</strong><small>从另一台设备的列表加入</small></span>${icon(discoveryGuideOpen ? "down" : "chevron")}</button>
           <button type="button" class="wait-method" data-action="copy-share-address" data-value=""${qrAvailable ? "" : " disabled"}>
             ${icon("copy")}<span><strong>复制地址</strong><small>在另一台设备粘贴</small></span></button>
         </div>
         <div id="wait-discovery-guide" class="wait-discovery-guide"${discoveryGuideOpen ? "" : " hidden"}>
           <p role="status">${guide}</p>
-          ${discoverable ? "<small>首次连接时，双方确认配对码。</small>" : discovery?.ready ? button("继续发现","discovery-start",{type:"quiet"}) : ""}
+          ${discoverable ? "<small>新设备可发现 5 分钟。首次连接时，双方确认配对码。</small>" : ""}
+          ${discovery?.ready && !discoverable ? button(trustedOnly ? "允许新设备加入" : "开启直连","discovery-start",{type:"quiet"}) : ""}
+          ${discoverable || trustedOnly ? button("关闭直连","discovery-stop",{type:"quiet"}) : ""}
         </div>
       </div>
     </section>`;
@@ -749,7 +770,7 @@
           <div class="pair">
             <button type="button" class="device-line device-count" data-action="devices" data-value="" aria-expanded="${devicesOpen}" aria-controls="connected-devices">${tile("phone")}<span class="device-count-info"><strong>${devices.length} 台设备</strong>
               <span class="device-status${devices.length ? " linked" : ""}">${devices.length ? "已连接" : "待扫码"}</span></span>${icon("chevron")}</button>
-            <div class="pair-tools">${current.discovery?.ready ? button("邀请设备","discovery-prompt",{type:"pair-toggle"}) : ""}
+            <div class="pair-tools">${current.discovery?.ready ? button("附近设备直连","discovery-prompt",{type:"pair-toggle"}) : ""}
             ${button("连接码","qr",{type:"pair-toggle",glyph:"code",expanded})}</div>
           </div>
           ${deviceList(devices)}
@@ -1261,11 +1282,14 @@
         return leaveGuest();
       case "join-folder":
         return desktopCommand("/folder");
-      case "discovery-prompt":
-        if (current.discovery?.mode === "public") return dialogView("新设备可发现",
-          '<p>剩余 '+discoveryTime(current.discovery.until)+'</p>',button("关闭","close")+button("停止发现","discovery-stop",{type:"primary"}));
-        return dialogView("让新设备找到我","<p>同一局域网的新设备可在「加入分享」里找到你。5 分钟后自动关闭，首次连接仍需核对验证码。</p>",
-          button("取消","close")+button("开启 5 分钟","discovery-start",{type:"primary"}));
+      case "discovery-prompt": {
+        if (current.discovery?.mode === "off") await discoveryAction("mode",{enabled:true});
+        const isPublic = current.discovery?.mode === "public";
+        const detail = isPublic ? "新设备可在「加入分享」里找到本机。剩余 "+discoveryTime(current.discovery.until)
+          : "新设备发现已到期，信任设备仍可加入。";
+        return dialogView("附近设备直连",`<p>${detail}</p>`,button("关闭","close")+button("关闭直连","discovery-stop")+
+          (isPublic ? "" : button("允许新设备加入","discovery-start",{type:"primary"})));
+      }
       case "discovery-start":
       case "discovery-stop":
         if (dialog.open) dialog.close();
@@ -1373,6 +1397,9 @@
         if (joinOptionsOpen) host.querySelector("#wait-options")?.scrollIntoView({block:"nearest"});
         return;
       case "discovery-guide":
+        if (!discoveryGuideOpen && current.discovery?.ready && current.discovery.mode === "off") {
+          await discoveryAction("mode",{enabled:true});
+        }
         discoveryGuideOpen = !discoveryGuideOpen;
         render();
         if (discoveryGuideOpen) host.querySelector("#wait-discovery-guide")?.scrollIntoView({block:"nearest"});
@@ -1448,7 +1475,7 @@
         return;
       case "tab":
         tab = value;
-        if (tab === "messages") unreadMessages = false;
+        if (tab === "messages") markMessagesRead();
         return render();
       case "message-send":
         return sendText();
@@ -1625,7 +1652,7 @@
   setInterval(() => { void poll(); }, 800);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
-      if (settingsPage.hidden && tab === "messages" && unreadMessages) { unreadMessages = false; render(); }
+      if (settingsPage.hidden && tab === "messages" && unreadMessages) { markMessagesRead(); render(); }
       void poll();
     }
   });

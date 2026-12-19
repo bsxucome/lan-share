@@ -212,7 +212,6 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) { service.close(); return; }
                     discovery = service;
-                    resumeDiscovery();
                 });
             } catch (Exception error) { Log.w("LanShare","设备发现初始化失败",error); }
         });
@@ -594,7 +593,7 @@ public final class MainActivity extends Activity {
         copy.addView(text(heading, 18, true));
         if (!searching) {
             String description = unavailable ? "可以扫描连接码或输入对方的连接地址。"
-                    : "请在另一台设备点「开启分享」，或扫描对方的二维码。";
+                    : "请让分享方开启「附近设备直连」，或扫描对方的二维码。";
             TextView help = text(description, 13, false);
             help.setTextColor(HOME_MUTED);
             help.setLineSpacing(dp(2), 1);
@@ -667,7 +666,7 @@ public final class MainActivity extends Activity {
         root.addView(header,new LinearLayout.LayoutParams(-1,-2));
         ScrollView scroll=new ScrollView(this);LinearLayout body=column();body.setBackgroundColor(PhoneHostView.SURFACE);body.setPadding(dp(18),dp(13),dp(18),dp(20));
         CheckBox discoveryPreference=new CheckBox(this);
-        discoveryPreference.setText("允许信任设备自动找到我开启的分享");
+        discoveryPreference.setText("附近设备直连开启后，允许信任设备在新设备发现到期后继续加入");
         discoveryPreference.setChecked(!"hidden".equals(discovery.snapshot().optString("visibility")));
         discoveryPreference.setOnCheckedChangeListener((control,enabled)->discovery.setTrustedDiscovery(enabled));
         body.addView(discoveryPreference,new LinearLayout.LayoutParams(-1,dp(48)));
@@ -753,7 +752,6 @@ public final class MainActivity extends Activity {
                 if (created == null) { toast("请先连接 Wi-Fi 或开启手机热点"); return; }
                 hosted = created;
                 nativeHostActive = true;
-                resumeDiscovery();
                 showPhoneHost();
             });
         });
@@ -806,34 +804,19 @@ public final class MainActivity extends Activity {
         applyBars(PhoneHostView.SURFACE, true);
         hostView = new PhoneHostView(this, hosted, this::showHome, this::endPhoneHost,
                 this::pickHostFiles, this::showDownloads, () -> discovery == null ? null : discovery.snapshot(),
-                this::showVisibility, this::resumeDiscovery, entry -> {
+                this::setNearbyDiscovery, entry -> {
                     if (entry.file != null) worker.execute(() -> openLocalFile(null, entry.file, PhoneShareStorage.mime(entry.name)));
                 });
         setContentView(hostView);
     }
 
-    private void resumeDiscovery() {
-        if (discovery != null && nativeHostActive) discovery.makeDiscoverable(true);
-    }
-
-    private void showVisibility() {
-        if(discovery==null||hosted==null)return;
-        JSONObject state=discovery.snapshot();
-        if("public".equals(state.optString("mode"))){
-            discovery.makeDiscoverable(false);
+    private void setNearbyDiscovery(boolean enabled) {
+        if (!nativeHostActive || discovery == null) return;
+        if (enabled && !discovery.snapshot().optBoolean("ready")) {
+            toast("附近设备直连暂不可用");
             return;
         }
-        PhoneSheet sheet=new PhoneSheet(this,"让新设备找到我");
-        TextView text=text("同一局域网的新设备可在「加入分享」里找到你。5 分钟后自动关闭，首次连接仍需核对验证码。",14,false);
-        text.setTextColor(HOME_MUTED);
-        sheet.body.addView(text,new LinearLayout.LayoutParams(-1,-2));
-        LinearLayout buttons=horizontal();
-        LinearLayout.LayoutParams first=new LinearLayout.LayoutParams(0,dp(47),1);
-        first.rightMargin=dp(8);
-        buttons.addView(homeControl("取消",0,false,view->sheet.dialog.dismiss()),first);
-        buttons.addView(homeControl("开启 5 分钟",0,true,view->{discovery.makeDiscoverable(true);sheet.dialog.dismiss();}),new LinearLayout.LayoutParams(0,dp(47),1));
-        appendSpace(sheet.body,buttons,16,-2);
-        sheet.show(null);
+        discovery.makeDiscoverable(enabled);
     }
 
     private void endPhoneHost() {

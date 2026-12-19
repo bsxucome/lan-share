@@ -43,7 +43,7 @@ import com.google.zxing.WriterException;
 import com.google.zxing.common.BitMatrix;
 import com.google.zxing.qrcode.QRCodeWriter;
 import java.util.List;
-import java.util.Locale;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.json.JSONObject;
 
@@ -59,8 +59,7 @@ final class PhoneHostView extends LinearLayout {
     private final Runnable pick;
     private final Runnable downloads;
     private final Supplier<JSONObject> discovery;
-    private final Runnable changeVisibility;
-    private final Runnable resumeDiscovery;
+    private final Consumer<Boolean> setNearbyDiscovery;
     interface EntryAction { void open(PhoneShareServer.Entry entry); }
     private final EntryAction open;
     private final Handler updates = new Handler(android.os.Looper.getMainLooper());
@@ -70,11 +69,9 @@ final class PhoneHostView extends LinearLayout {
     private boolean joined;
     private boolean sending;
     private boolean messaging;
-    private boolean unreadMessages;
-    private int observedMessages;
     private String messageDraft = "";
     private Button messageTab;
-    private View messageDot;
+    private TextView messageBadge;
     private ScrollView messageScroll;
     private int largestHeight;
     private Button transfers;
@@ -82,7 +79,8 @@ final class PhoneHostView extends LinearLayout {
     private LinearLayout waitingGuide;
     private TextView guideText;
     private TextView guidePairing;
-    private Button continueDiscovery;
+    private Button enableNearby;
+    private Button stopNearby;
     private int displayedPeerCount = -1;
     private PhoneSheet qrDeviceSheet;
     private ScrollView qrDeviceScroll;
@@ -92,7 +90,7 @@ final class PhoneHostView extends LinearLayout {
     private String rendered = "";
 
     PhoneHostView(Context context, PhoneShareServer share, Runnable leave, Runnable end, Runnable pick,
-            Runnable downloads, Supplier<JSONObject> discovery, Runnable changeVisibility, Runnable resumeDiscovery, EntryAction open) {
+            Runnable downloads, Supplier<JSONObject> discovery, Consumer<Boolean> setNearbyDiscovery, EntryAction open) {
         super(context);
         this.share = share;
         this.leave = leave;
@@ -100,8 +98,7 @@ final class PhoneHostView extends LinearLayout {
         this.pick = pick;
         this.downloads = downloads;
         this.discovery = discovery;
-        this.changeVisibility = changeVisibility;
-        this.resumeDiscovery = resumeDiscovery;
+        this.setNearbyDiscovery = setNearbyDiscovery;
         this.open = open;
         setOrientation(VERTICAL);
         setBackgroundColor(SURFACE);
@@ -137,12 +134,7 @@ final class PhoneHostView extends LinearLayout {
 
     private void update() {
         boolean online = share.linked();
-        List<PhoneShareServer.Message> messages = share.messages();
-        for (int i = observedMessages; i < messages.size(); i++) {
-            if (!messages.get(i).fromHost() && (code || !messaging)) unreadMessages = true;
-        }
-        observedMessages = messages.size();
-        if (!code && messaging) unreadMessages = false;
+        if (!code && messaging && getWindowVisibility() == VISIBLE) share.markHostMessagesRead();
         if (online && !joined) {
             joined = true;
             if (waiting || code) showTransfers();
@@ -267,7 +259,7 @@ final class PhoneHostView extends LinearLayout {
         LinearLayout methods = new LinearLayout(getContext());
         methods.setOrientation(VERTICAL);
         methods.setMeasureWithLargestChildEnabled(true);
-        LinearLayout nearby = waitingMethod("从设备列表加入","从附近设备中选择",R.drawable.ic_share_devices);
+        LinearLayout nearby = waitingMethod("附近设备直连","从另一台设备的列表加入",R.drawable.ic_share_devices);
         ImageView chevron = new ImageView(getContext());
         chevron.setImageResource(R.drawable.ic_chevron_right);
         chevron.setColorFilter(ACCENT);
@@ -289,11 +281,25 @@ final class PhoneHostView extends LinearLayout {
         waitingGuide.setVisibility(GONE);
         guideText = label("",14,false);
         waitingGuide.addView(guideText,new LayoutParams(-1,-2));
-        guidePairing = label("首次连接时，双方确认配对码。",12,false);
+        guidePairing = label("新设备可发现 5 分钟。首次连接时，双方确认配对码。",12,false);
         guidePairing.setTextColor(MUTED);
         addSpaced(waitingGuide,guidePairing,3,-2);
-        continueDiscovery = button("继续发现",false,resumeDiscovery);
-        addSpaced(waitingGuide,continueDiscovery,5,-2);
+        LinearLayout discoveryActions = new LinearLayout(getContext());
+        discoveryActions.setGravity(Gravity.END);
+        enableNearby = button("开启直连",false,() -> {
+            setNearbyDiscovery.accept(true);
+            updateWaitingGuide();
+            revealWaitingGuide(waitingGuide);
+        });
+        stopNearby = button("关闭直连",false,() -> {
+            setNearbyDiscovery.accept(false);
+            updateWaitingGuide();
+        });
+        discoveryActions.addView(enableNearby,new LayoutParams(-2,-2));
+        LayoutParams stopSpace = new LayoutParams(-2,-2);
+        stopSpace.setMarginStart(dp(6));
+        discoveryActions.addView(stopNearby,stopSpace);
+        addSpaced(waitingGuide,discoveryActions,5,-2);
         addSpaced(options,waitingGuide,8,-2);
         nearby.setOnClickListener(v -> {
             boolean expanded = waitingGuide.getVisibility() != VISIBLE;
@@ -301,6 +307,10 @@ final class PhoneHostView extends LinearLayout {
             chevron.setRotation(expanded ? 90 : 0);
             waitingGuide.setVisibility(expanded ? VISIBLE : GONE);
             if (expanded) {
+                JSONObject state = discovery.get();
+                if (state != null && state.optBoolean("ready") && "off".equals(state.optString("mode"))) {
+                    setNearbyDiscovery.accept(true);
+                }
                 updateWaitingGuide();
                 revealWaitingGuide(waitingGuide);
             }
@@ -372,13 +382,18 @@ final class PhoneHostView extends LinearLayout {
         JSONObject state = discovery.get();
         boolean ready = state != null && state.optBoolean("ready");
         boolean discoverable = ready && "public".equals(state.optString("mode"));
+        boolean trustedOnly = ready && "trusted".equals(state.optString("mode"));
         String name = PhoneShareServer.nickname(getContext());
         if (name.isEmpty()) name = android.os.Build.MODEL;
         String text = discoverable ? "在另一台设备打开「加入分享」，选择「" + name + "」。"
-                : ready ? "新设备发现已关闭，可以继续发现或扫码加入。" : "附近设备发现暂不可用，可以扫码或复制地址加入。";
+                : trustedOnly ? "新设备发现已到期，信任设备仍可加入。"
+                : ready ? "附近设备直连已关闭。" : "附近设备直连暂不可用，可以扫码或复制地址加入。";
         if (!text.contentEquals(guideText.getText())) guideText.setText(text);
         guidePairing.setVisibility(discoverable ? VISIBLE : GONE);
-        continueDiscovery.setVisibility(ready && !discoverable ? VISIBLE : GONE);
+        String enableText = trustedOnly ? "允许新设备加入" : "开启直连";
+        if (!enableText.contentEquals(enableNearby.getText())) enableNearby.setText(enableText);
+        enableNearby.setVisibility(ready && !discoverable ? VISIBLE : GONE);
+        stopNearby.setVisibility(discoverable || trustedOnly ? VISIBLE : GONE);
     }
 
     private ImageView qrImage(int length) {
@@ -587,14 +602,22 @@ final class PhoneHostView extends LinearLayout {
         tabs.setBackgroundColor(Color.WHITE);
         addTab(tabs,"接收",!sending && !messaging,() -> { messaging = false; sending = false; showTransfers(); });
         addTab(tabs,"发送",sending && !messaging,() -> { messaging = false; sending = true; showTransfers(); });
-        messageTab = addTab(tabs,"消息",messaging,() -> { messaging = true; unreadMessages = false; showTransfers(); });
+        messageTab = addTab(tabs,"消息",messaging,() -> { messaging = true; share.markHostMessagesRead(); showTransfers(); });
         FrameLayout messageTabFrame = (FrameLayout) messageTab.getParent();
-        messageDot = new View(getContext());
-        messageDot.setBackground(block(0xffe53945,3,false));
-        FrameLayout.LayoutParams dotSpace = new FrameLayout.LayoutParams(dp(6),dp(6),Gravity.TOP | Gravity.END);
-        dotSpace.topMargin = dp(9);
-        dotSpace.setMarginEnd(dp(9));
-        messageTabFrame.addView(messageDot,dotSpace);
+        messageBadge = label("",10,true);
+        messageBadge.setTextColor(Color.WHITE);
+        messageBadge.setGravity(Gravity.CENTER);
+        messageBadge.setSingleLine(true);
+        messageBadge.setIncludeFontPadding(false);
+        messageBadge.setMinimumWidth(dp(16));
+        messageBadge.setMinimumHeight(dp(16));
+        messageBadge.setPadding(dp(4),0,dp(4),0);
+        messageBadge.setBackground(block(0xffce2639,20,false));
+        messageBadge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        FrameLayout.LayoutParams badgeSpace = new FrameLayout.LayoutParams(-2,-2,Gravity.TOP | Gravity.END);
+        badgeSpace.topMargin = dp(4);
+        badgeSpace.setMarginEnd(dp(3));
+        messageTabFrame.addView(messageBadge,badgeSpace);
         styleMessageTab();
         if (!sending && !messaging) {
             ImageView folder = new ImageView(getContext());
@@ -690,9 +713,14 @@ final class PhoneHostView extends LinearLayout {
         Button nickname=button("我的昵称  ·  "+(currentName.isEmpty()?"自动分配":currentName),false,() -> {sheet.dialog.dismiss();editNickname();});
         nickname.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);sheet.body.addView(nickname,new LayoutParams(-1,dp(44)));
         LinearLayout actions=new LinearLayout(getContext());
-        String discover=discoveryLabel();
-        if(discover!=null){
-            Button invite=button(discover,false,() -> {sheet.dialog.dismiss();changeVisibility.run();});
+        JSONObject state=discovery.get();
+        if(state!=null && state.optBoolean("ready")){
+            boolean directEnabled = !"off".equals(state.optString("mode"));
+            Button invite=button(directEnabled ? "关闭附近设备直连" : "开启附近设备直连",false,() -> {
+                sheet.dialog.dismiss();
+                setNearbyDiscovery.accept(!directEnabled);
+                if (!directEnabled) Toast.makeText(getContext(),"新设备可从「加入分享」找到本机，持续 5 分钟",Toast.LENGTH_SHORT).show();
+            });
             sheet.body.addView(invite,new LayoutParams(-1,dp(44)));
         }
         Button qr=button("连接码",false,() -> {sheet.dialog.dismiss();openCode();});
@@ -700,14 +728,6 @@ final class PhoneHostView extends LinearLayout {
         LayoutParams qrSpace=new LayoutParams(0,dp(44),1);qrSpace.rightMargin=dp(8);actions.addView(qr,qrSpace);actions.addView(finish,new LayoutParams(0,dp(44),1));
         LayoutParams actionsSpace=new LayoutParams(-1,-2);actionsSpace.topMargin=dp(10);sheet.body.addView(actions,actionsSpace);
         sheet.show(null);
-    }
-
-    private String discoveryLabel() {
-        JSONObject state = discovery.get();
-        if (state == null || !state.optBoolean("ready")) return null;
-        if (!"public".equals(state.optString("mode"))) return "让新设备找到我";
-        long seconds = Math.max(0,(state.optLong("until")-System.currentTimeMillis()+999)/1000);
-        return String.format(Locale.ROOT,"新设备可发现 · %02d:%02d · 关闭",seconds/60,seconds%60);
     }
 
     private void editNickname() {
@@ -779,8 +799,12 @@ final class PhoneHostView extends LinearLayout {
 
     private void styleMessageTab() {
         if (messageTab == null) return;
-        messageDot.setVisibility(unreadMessages ? VISIBLE : GONE);
-        messageTab.setContentDescription(unreadMessages ? "消息，有未读消息" : "消息");
+        int unread = share.unreadHostMessages();
+        messageBadge.setVisibility(unread > 0 ? VISIBLE : GONE);
+        String count = unread > 99 ? "99+" : Integer.toString(unread);
+        if (!count.contentEquals(messageBadge.getText())) messageBadge.setText(count);
+        String description = unread > 0 ? "消息，" + unread + " 条未读消息" : "消息";
+        if (!description.equals(messageTab.getContentDescription())) messageTab.setContentDescription(description);
     }
 
     private void showMessageComposer() {

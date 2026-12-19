@@ -52,6 +52,7 @@ final class PeerDiscovery implements AutoCloseable {
     private String requestedPeer = "";
     private volatile String mode = "trusted", error = "";
     private volatile long until;
+    private volatile boolean nearbyEnabled;
     private volatile boolean foreground = true, stopped;
 
     interface Host {
@@ -163,12 +164,16 @@ final class PeerDiscovery implements AutoCloseable {
         for(Device d:seen.values())if(!trusted.containsKey(d.id)&&!blocked.containsKey(d.id))b.put(d.json(true));
         for(Device d:blocked.values())c.put(d.json(false));
         Pair p=pair;
-        return object("mode",publicNow()?"public":mode,"visibility",mode,"until",until,"ready",server!=null&&udp!=null,"error",error,"trusted",a,"others",b,"blocked",c,
+        return object("mode",publicNow()?"public":nearbyEnabled&&"trusted".equals(mode)?"trusted":"off",
+                "visibility",mode,"until",until,"ready",server!=null&&udp!=null,"error",error,"trusted",a,"others",b,"blocked",c,
                 "connecting",p==null?requestedPeer:p.peer.id,
                 "pairing",p==null||p.code==null||p.automatic||p.cancelled?JSONObject.NULL:object("id",p.id,"peer",p.peer.name,"ip",p.peer.ip,"kind",p.peer.kind,"code",p.code,"until",p.until,"confirmed",p.confirmed,"trust",p.remember));
     }
     synchronized void makeDiscoverable(boolean value){
-        until=value&&host.hosting()?System.currentTimeMillis()+300000:0;
+        if(!value){endHosting();return;}
+        if(!host.hosting())return;
+        nearbyEnabled=true;
+        until=System.currentTimeMillis()+300000;
         refresh();
     }
     synchronized void setTrustedDiscovery(boolean value){
@@ -177,6 +182,7 @@ final class PeerDiscovery implements AutoCloseable {
         refresh();
     }
     synchronized void endHosting(){
+        nearbyEnabled=false;
         until=0;
         if(pair!=null&&!pair.initiator)cancelPair(pair);
         refresh();
@@ -244,7 +250,7 @@ final class PeerDiscovery implements AutoCloseable {
             Iterator<Device> iterator=seen.values().iterator();while(iterator.hasNext())if(now-iterator.next().lastSeen>11000)iterator.remove();
             peers=new ArrayList<>(trusted.values());visibility=mode;
         }
-        if(!foreground||!host.hosting()||udp==null)return;
+        if(!nearbyEnabled||!foreground||!host.hosting()||udp==null)return;
         String name=PhoneShareServer.nickname(app);if(name.isEmpty())name=android.os.Build.MODEL;
         byte[] payload=bytes(object("id",identity.id,"name",name,"kind","phone","port",server.getLocalPort(),"time",now,"cert",identity.encoded));
         if(publicNow())send(object("v",2,"type","public","payload",encode(payload),"signature",encode(identity.sign(payload))));
@@ -347,7 +353,8 @@ final class PeerDiscovery implements AutoCloseable {
             int port=first.getInt("port");
             if(!hex(id)||!hex(first.getString("commit"))||name.length()>80||port<1||port>65535||!Arrays.asList("phone","computer").contains(kind))return;
             synchronized(this){
-                if(!foreground||!host.available(kind,false)||pair!=null||(!publicNow()&&("hidden".equals(mode)||!trusted.containsKey(peer.id))))return;
+                if(!nearbyEnabled||!foreground||!host.available(kind,false)||pair!=null||
+                        (!publicNow()&&("hidden".equals(mode)||!trusted.containsKey(peer.id))))return;
                 long now=System.currentTimeMillis();Long last=requests.get(peer.ip);
                 if(last!=null&&now-last<2500)return;
                 if(requests.size()>256)requests.clear();requests.put(peer.ip,now);

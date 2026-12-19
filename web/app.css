@@ -202,7 +202,12 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
 .workspace-tabs .tabs button + button { margin-left: 20px; }
 .workspace-tabs > .icon-button { height: 38px; min-height: 38px; border-color: var(--line); }
 .message-tab-label { position: relative; }
-.message-unread { position: absolute; inset-block-start: -2px; inset-inline-end: -7px; width: 6px; height: 6px; background: #e53945; border-radius: 50%; }
+.message-unread {
+  position: absolute; inset-block-start: -9px; inset-inline-start: calc(100% - 5px);
+  display: grid; place-items: center; min-inline-size: 16px; block-size: 16px; padding-inline: 4px;
+  border-radius: 999px; background: #ce2639; color: #fff; font-size: .625rem; font-weight: 700;
+  font-variant-numeric: tabular-nums; line-height: 1; pointer-events: none;
+}
 .message-panel { min-width: 0; display: flex; flex-direction: column; }
 .message-list { min-height: 185px; max-height: 46vh; overflow-y: auto; overscroll-behavior: contain; display: grid; align-content: start; gap: 21px; padding: 5px 0 14px; scrollbar-width: thin; scrollbar-color: var(--track) transparent; }
 .message-list::-webkit-scrollbar { width: 5px; }
@@ -404,7 +409,8 @@ html.message-mode, html.message-mode body { height: 100%; overflow: hidden; }
 .wait-discovery-guide p { font-size: .875rem; line-height: 1.5; }
 .wait-discovery-guide small { display: block; margin-top: 4px; color: var(--muted); }
 .wait-discovery-guide:has(> button) { display: flex; flex-wrap: wrap; align-items: center; column-gap: 12px; }
-.wait-discovery-guide button { color: var(--accent); padding-inline: 0; }
+.wait-discovery-guide button { min-height: 36px; margin-inline-start: auto; color: var(--accent); padding-inline: 4px; }
+.wait-discovery-guide button + button { margin-inline-start: 0; }
 @media (max-height: 700px) {
   .wait-flow h2 { font-size: 1.5rem; }
   .wait-flow > p { margin-block: 4px 10px; }

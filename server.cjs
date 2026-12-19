@@ -8,6 +8,11 @@ const { execFile, spawn } = require("node:child_process");
 const { promisify } = require("node:util");
 const { pipeline } = require("node:stream/promises");
 const sea = require("node:sea");
+const {Discovery} = sea.isSea() ? (() => {
+  const module = {exports:{}};
+  new Function("require","module","exports",Buffer.from(sea.getAsset("discovery.cjs")).toString("utf8"))(require,module,module.exports);
+  return module.exports;
+})() : require("./discovery.cjs");
 
 const exec = promisify(execFile);
 const headless = process.argv.includes("--headless");
@@ -19,7 +24,7 @@ const releaseBase = "https://github.com/bsxucome/lan-share/releases/download/";
 let updating = false;
 let closeDesktopWindow;
 let desktopWindowPid;
-const inbox = path.join(process.env.LAN_SHARE_INBOX || path.join(os.homedir(), "Downloads"), "局域网分享");
+const defaultInbox = path.join(process.env.LAN_SHARE_INBOX || path.join(os.homedir(), "Downloads"), "局域网分享");
 const settingsDirectory = process.env.LAN_SHARE_SETTINGS_DIR || path.join(process.env.LOCALAPPDATA || os.homedir(), "LanShare");
 const settingsFile = path.join(settingsDirectory, "settings.json");
 let settings = loadSettings();
@@ -31,6 +36,9 @@ const maxEndedListeners = 4;
 let session = null;
 let changingSession = false;
 let choosing = false;
+let discovery = null;
+let discoveryStart = Promise.resolve();
+let discoveryError = "";
 
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
@@ -57,6 +65,7 @@ function loadSettings() {
     if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("无效的设置文件");
     saved.receiveMode = saved.receiveMode === "auto" ? "auto" : "manual";
     if (!validNickname(saved.nickname)) delete saved.nickname;
+    if (typeof saved.receiveDirectory !== "string" || !path.isAbsolute(saved.receiveDirectory)) delete saved.receiveDirectory;
     return saved;
   } catch (error) {
     if (error.code === "ENOENT") return {receiveMode: "auto"};
@@ -66,17 +75,35 @@ function loadSettings() {
 }
 
 function settingsView() {
-  return {receiveMode: settings.receiveMode, nickname: settings.nickname ?? null, inbox};
+  return {receiveMode: settings.receiveMode, nickname: settings.nickname ?? null, inbox: inbox(), defaultInbox,
+    customInbox: Boolean(settings.receiveDirectory)};
 }
+
+function inbox() { return settings.receiveDirectory || defaultInbox; }
 
 function saveSettings(changes) {
   if (!changes || typeof changes !== "object" || Array.isArray(changes)) throw new RequestError(400, "无效的设置");
   const fields = Object.keys(changes);
-  if (!fields.length || fields.some(field => field !== "receiveMode" && field !== "nickname")) throw new RequestError(400, "无效的设置项");
+  if (!fields.length || fields.some(field => !["receiveMode","nickname","receiveDirectory"].includes(field))) throw new RequestError(400, "无效的设置项");
   if (Object.hasOwn(changes,"receiveMode") && !["auto", "manual"].includes(changes.receiveMode)) throw new RequestError(400, "无效的接收方式");
   if (Object.hasOwn(changes,"nickname") && !validNickname(changes.nickname)) throw new RequestError(400, "设备昵称无效");
   const next = {...settings, ...changes};
   if (typeof next.nickname === "string") next.nickname = next.nickname.trim();
+  if (Object.hasOwn(changes,"receiveDirectory")) {
+    const directory = changes.receiveDirectory === null ? defaultInbox : changes.receiveDirectory;
+    if (typeof directory !== "string" || !path.isAbsolute(directory) || directory.includes("\0")) throw new RequestError(400,"接收目录无效");
+    let probe;
+    try {
+      if (changes.receiveDirectory === null) fs.mkdirSync(directory,{recursive:true});
+      if (!fs.statSync(directory).isDirectory()) throw new Error("Not a directory");
+      probe = fs.mkdtempSync(path.join(directory,".lanshare-write-"));
+      fs.rmdirSync(probe);
+    } catch (error) {
+      throw new RequestError(400,"接收目录不存在或无法写入，请选择其他文件夹");
+    }
+    if (changes.receiveDirectory === null || path.normalize(directory) === path.normalize(defaultInbox)) delete next.receiveDirectory;
+    else next.receiveDirectory = path.normalize(directory);
+  }
   fs.mkdirSync(settingsDirectory, {recursive: true});
   const temporary = settingsFile + "." + randomBytes(8).toString("hex") + ".tmp";
   try {
@@ -100,6 +127,40 @@ function interfaces() {
     entries.filter(entry => !entry.internal && entry.family === "IPv4" && privateIPv4(entry.address))
       .map(entry => ({label, address: entry.address, netmask: entry.netmask}))
   );
+}
+
+function preferredInterface() {
+  const available = interfaces();
+  return available.find(entry => /^(?:WLAN|Wi[\s-]?Fi|无线网络连接)(?:\s+\d+)?$/i.test(entry.label)) || available[0];
+}
+
+function selectDiscoveryAdapter(adapter) {
+  if (!discovery || !adapter) return Promise.resolve();
+  discoveryStart = discoveryStart.catch(() => {}).then(async () => {
+    try {
+      await discovery.start(adapter);
+      discoveryError = "";
+    } catch (error) {
+      discovery.stopNetwork();
+      discoveryError = "自动发现暂不可用，可使用连接码分享";
+    }
+  });
+  return discoveryStart;
+}
+
+async function nativeShare(address) {
+  if (!session) await beginShare(address,true);
+  const active = session;
+  if (!active || active.adapter.address !== address || active.closing) throw new RequestError(409,"请结束当前网络的分享后重试");
+  return {
+    url:active.url,
+    valid:() => active.server.listening,
+    identify:(socket,id,ip) => {
+      const port = socket.localPort;
+      active.securePeers.set(port,{id,ip});
+      socket.once("close",() => active.securePeers.delete(port));
+    },
+  };
 }
 
 function json(res, status, data) {
@@ -207,17 +268,20 @@ function state(active, admin) {
   return {
     active: Boolean(active),
     linked: Boolean(active && Date.now() - active.lastSeen < 10500),
-    url: admin ? active?.url : undefined,
+    url: admin ? active?.publicUrl || active?.url : undefined,
+    shareId: admin ? active?.key : undefined,
+    qrAvailable: admin ? Boolean(active && (!active.secure || active.publicUrl)) : undefined,
     hostIp: !admin && active ? active.adapter.address : undefined,
     files: files.map(fileView),
     messageCount: active && !active.closing ? active.messages.size : 0,
     devices: admin ? devices : undefined,
-    inbox: admin ? inbox : undefined,
+    inbox: admin ? inbox() : undefined,
     addresses: admin ? interfaces() : undefined,
     version: admin ? appVersion : undefined,
     canUpdate: admin ? desktopWindow : undefined,
     receiveMode: admin ? settings.receiveMode : undefined,
     nickname: admin ? settings.nickname ?? null : undefined,
+    discovery: admin && discovery ? {...discovery.snapshot(), address:discovery.adapter?.address,error:discoveryError} : undefined,
   };
 }
 
@@ -249,21 +313,23 @@ function recordDevice(active, req) {
   const query = new URL(req.url, "http://localhost").searchParams;
   const id = query.get("client");
   if (!/^[a-f0-9]{24}$/.test(id || "")) return;
-  const owner = "client:" + id;
+  const securePeer = active.securePeers.get(req.socket.remotePort);
+  const owner = securePeer ? "native:" + securePeer.id : "client:" + id;
   const sender = senderNumber(active, owner);
   const nickname = query.get("nickname");
   const kind = query.get("kind");
   active.devices.set(owner, {
     sender, name: deviceName(sender, validNickname(nickname) ? nickname : ""),
-    ip: req.socket.remoteAddress.replace(/^::ffff:/, ""), kind: deviceKinds.has(kind) ? kind : "browser", lastSeen: Date.now(),
+    ip: securePeer?.ip || req.socket.remoteAddress.replace(/^::ffff:/, ""), kind: deviceKinds.has(kind) ? kind : "browser", lastSeen: Date.now(),
   });
 }
 
-function messageOwner(req, admin) {
+function messageOwner(active, req, admin) {
   if (admin) return "host";
   const client = new URL(req.url, "http://localhost").searchParams.get("client");
   if (!/^[a-f0-9]{24}$/.test(client || "")) throw new RequestError(400, "消息身份无效");
-  return "client:" + client;
+  const securePeer = active.securePeers.get(req.socket.remotePort);
+  return securePeer ? "native:" + securePeer.id : "client:" + client;
 }
 
 function messageView(message, owner) {
@@ -290,7 +356,7 @@ async function sendMessage(active, req, admin, owner) {
   const sender = senderNumber(active, owner);
   const name = deviceName(sender, admin ? settings.nickname ?? nickname : nickname);
   const message = {id: randomBytes(16).toString("hex"), owner, sender, name, text,
-    ip: admin ? active.adapter.address : req.socket.remoteAddress.replace(/^::ffff:/, "")};
+    ip: admin ? active.adapter.address : active.securePeers.get(req.socket.remotePort)?.ip || req.socket.remoteAddress.replace(/^::ffff:/, "")};
   active.messages.set(key, message);
   return messageView(message, owner);
 }
@@ -299,7 +365,7 @@ function stillActive(active) {
   if (active !== session || active.closing) throw new RequestError(410, "分享已结束");
 }
 
-async function beginShare(address) {
+async function beginShare(address, secure = false) {
   if (updating) throw new RequestError(409, "正在安装更新，请稍候");
   if (session || changingSession) throw new RequestError(409, "已有分享开启");
   const adapter = interfaces().find(item => item.address === address);
@@ -307,17 +373,19 @@ async function beginShare(address) {
   changingSession = true;
   let temp;
   try {
-    await fsp.mkdir(inbox, {recursive: true});
-    temp = await fsp.mkdtemp(path.join(inbox, ".未完成-"));
+    const directory = inbox();
+    await fsp.mkdir(directory, {recursive: true});
+    temp = await fsp.mkdtemp(path.join(directory, ".未完成-"));
     const active = {
       key: randomBytes(24).toString("hex"),
-      adapter, temp, files: new Map(), uploads: new Map(), messages: new Map(), messageSenders: new Map(), nextMessageSender: 1,
+      adapter, secure, securePeers:new Map(), temp, receiveTemps: new Map([[directory,Promise.resolve(temp)]]), files: new Map(), uploads: new Map(), messages: new Map(), messageSenders: new Map(), nextMessageSender: 1,
       devices: new Map(),
       pending: new Set(), lastSeen: 0, closing: false,
     };
     active.server = listener((req, res) => lanRequest(active, req, res));
-    await bind(active.server, 0, adapter.address);
-    active.host = `${adapter.address}:${active.server.address().port}`;
+    const bindAddress = secure ? "127.0.0.1" : adapter.address;
+    await bind(active.server, 0, bindAddress);
+    active.host = `${bindAddress}:${active.server.address().port}`;
     active.url = `http://${active.host}/s/${active.key}`;
     session = active;
   } catch (error) {
@@ -328,6 +396,19 @@ async function beginShare(address) {
   }
 }
 
+async function enableQr(active) {
+  if (!active || active.closing) throw new RequestError(410,"分享未开启");
+  if (!active.secure || active.publicUrl) return;
+  const qrServer = listener((req,res) => lanRequest(active,req,res));
+  try {
+    await bind(qrServer,0,active.adapter.address);
+    stillActive(active);
+    active.publicHost = `${active.adapter.address}:${qrServer.address().port}`;
+    active.publicUrl = `http://${active.publicHost}/s/${active.key}`;
+    active.qrServer = qrServer;
+  } catch (error) { qrServer.close(); throw error; }
+}
+
 async function endShare() {
   const active = session;
   if (!active) return;
@@ -335,6 +416,7 @@ async function endShare() {
   active.closing = true;
   session = null;
   active.server.closeAllConnections();
+  active.qrServer?.closeAllConnections();
   active.ended = Promise.allSettled([...active.pending]).then(() => {
     const finalState = {...state(active, false), active: false, linked: false};
     active.files.clear();
@@ -346,9 +428,12 @@ async function endShare() {
   });
   try {
     await active.ended;
-    await fsp.rm(active.temp, {recursive: true, force: true, maxRetries: 2});
+    const directories = await Promise.allSettled(active.receiveTemps.values());
+    await Promise.all(directories.filter(item => item.status === "fulfilled").map(item =>
+      fsp.rm(item.value, {recursive: true, force: true, maxRetries: 2})));
   } finally {
     retainEndedListener(active.server);
+    if (active.qrServer) retainEndedListener(active.qrServer);
     changingSession = false;
   }
 }
@@ -527,7 +612,23 @@ async function reserveUpload(active, fields, kind) {
   const existing = active.uploads.get(uploadKey);
   if (existing) return existing;
   const file = newFile(kind, name, size);
-  file.filename = path.join(active.temp, file.id);
+  let stage = active.temp;
+  if (kind === "in") {
+    const directory = inbox();
+    file.receiveDirectory = directory;
+    if (!active.receiveTemps.has(directory)) {
+      const creating = fsp.mkdtemp(path.join(directory,".未完成-")).catch(error => {
+        active.receiveTemps.delete(directory);
+        throw error;
+      });
+      active.receiveTemps.set(directory,creating);
+    }
+    stage = await active.receiveTemps.get(directory);
+    stillActive(active);
+    const reserved = active.uploads.get(uploadKey);
+    if (reserved) return reserved;
+  }
+  file.filename = path.join(stage, file.id);
   if (kind === "in" && settings.receiveMode === "manual") {
     file.status = "pending";
     active.uploads.set(uploadKey, file);
@@ -575,7 +676,7 @@ async function storeCompleted(active, file) {
   const parsed = path.parse(file.name);
   for (let suffix = 0; suffix < 10000; suffix++) {
     const name = suffix === 0 ? file.name : `${parsed.name} (${suffix})${parsed.ext}`;
-    const destination = path.join(inbox, name);
+    const destination = path.join(file.receiveDirectory, name);
     try {
       try { await fsp.link(file.filename, destination); }
       catch (error) {
@@ -704,8 +805,42 @@ async function download(active, file, req, res) {
 
 async function api(active, admin, route, req, res) {
   const method = req.method;
+  if (admin && route.startsWith("/discovery/")) {
+    if (!discovery) throw new RequestError(503,"自动发现暂不可用");
+    const fields = method === "POST" ? await readJson(req) : {};
+    if (route === "/discovery/network" && method === "POST") {
+      if (session) throw new RequestError(409,"请先结束分享");
+      const adapter = interfaces().find(item => item.address === fields.address);
+      if (!adapter) throw new RequestError(400,"请选择可用网络");
+      await selectDiscoveryAdapter(adapter);
+    } else if (route === "/discovery/mode" && method === "POST") {
+      discovery.setMode(fields.mode);
+    } else if (route === "/discovery/connect" && method === "POST") {
+      if (discovery.pair) throw new RequestError(409,"正在连接其他设备");
+      if (!discovery.devices.has(fields.id)) throw new RequestError(404,"设备已离线");
+      discoveryError = "";
+      void discovery.outgoing(fields.id).catch(() => {discoveryError = "连接未完成，请重新连接";});
+    } else if (route === "/discovery/confirm" && method === "POST") {
+      discovery.confirm(fields.id,fields.trust);
+    } else if (route === "/discovery/cancel" && method === "POST") {
+      discovery.cancel(fields.id,fields.block);
+    } else if (route === "/discovery/manage" && method === "POST") {
+      if (!["revoke","block","unblock"].includes(fields.action)) throw new RequestError(400,"无效操作");
+      discovery.manage(fields.id,fields.action);
+    } else throw new RequestError(404,"找不到发现操作");
+    return json(res,200,state(session,true));
+  }
   if (admin && route === "/settings" && method === "GET") return json(res, 200, settingsView());
   if (admin && route === "/settings" && method === "POST") return json(res, 200, saveSettings(await readJson(req)));
+  if (admin && route === "/settings/directory" && method === "POST") {
+    if (choosing) throw new RequestError(409,"正在选择文件，请稍候");
+    choosing = true;
+    try {
+      const {stdout} = await runWindowsHelper(["--choose-folder",String(desktopWindowPid || 0),inbox()],600000);
+      const selected = JSON.parse(stdout);
+      return json(res,200,selected ? {...saveSettings({receiveDirectory:selected}),changed:true} : {...settingsView(),changed:false});
+    } finally { choosing = false; }
+  }
   if (admin && route === "/update/check" && method === "GET") return json(res, 200, await checkUpdate());
   if (admin && route === "/update/install" && method === "POST") {
     const {version} = await readJson(req);
@@ -719,21 +854,27 @@ async function api(active, admin, route, req, res) {
   }
   if (admin && route === "/start" && method === "POST") {
     await beginShare((await readJson(req))?.address);
+    void selectDiscoveryAdapter(session.adapter);
     return json(res, 200, state(session, true));
+  }
+  if (admin && route === "/qr-enable" && method === "POST") {
+    await enableQr(session);
+    return json(res,200,state(session,true));
   }
   if (admin && route === "/end" && method === "POST") {
     await endShare();
     return json(res, 200, state(null, true));
   }
   if (admin && route === "/folder" && method === "POST") {
-    await fsp.mkdir(inbox, {recursive: true});
-    await openInExplorer(inbox,false);
-    return json(res, 200, {path: inbox});
+    const directory = inbox();
+    await fsp.mkdir(directory, {recursive: true});
+    await openInExplorer(directory,false);
+    return json(res, 200, {path: directory});
   }
   if (!active) throw new RequestError(410, "分享未开启");
   stillActive(active);
   if (route === "/messages" && (method === "GET" || method === "POST")) {
-    const owner = messageOwner(req, admin);
+    const owner = messageOwner(active, req, admin);
     if (method === "GET") return json(res, 200, {messages: [...active.messages.values()].map(message => messageView(message, owner))});
     return json(res, 200, {message: await sendMessage(active, req, admin, owner)});
   }
@@ -780,7 +921,9 @@ async function api(active, admin, route, req, res) {
 
 async function lanRequest(active, req, res) {
   const {address, netmask} = active.adapter;
-  if (req.headers.host !== active.host || (ipv4(req.socket.remoteAddress) & ipv4(netmask)) !== (ipv4(address) & ipv4(netmask))) {
+  const internal = active.secure && req.headers.host === active.host && req.socket.remoteAddress === "127.0.0.1";
+  const publicHost = active.secure ? active.publicHost : active.host;
+  if (!internal && (req.headers.host !== publicHost || (ipv4(req.socket.remoteAddress) & ipv4(netmask)) !== (ipv4(address) & ipv4(netmask)))) {
     throw new RequestError(403, "仅允许当前局域网设备连接");
   }
   const route = req.url.split("?")[0];
@@ -801,6 +944,12 @@ async function lanRequest(active, req, res) {
 }
 
 async function main() {
+  if (!process.env.LAN_SHARE_DISCOVERY_DISABLED) {
+    try {
+      discovery = new Discovery(settingsDirectory,() => settings.nickname || "我的电脑",nativeShare);
+      void selectDiscoveryAdapter(preferredInterface());
+    } catch (error) { console.error("自动发现初始化失败",error.message); }
+  }
   const control = listener((req, res) => {
     if (req.headers.host !== `127.0.0.1:${control.address().port}`) throw new RequestError(403, "此页面仅供本机管理");
     const route = req.url.split("?")[0];
@@ -818,6 +967,7 @@ async function main() {
     stopping = true;
     control.close();
     control.closeAllConnections();
+    discovery?.close();
     try { await endShare(); }
     finally { process.exit(0); }
   }

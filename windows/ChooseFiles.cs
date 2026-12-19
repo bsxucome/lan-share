@@ -36,6 +36,22 @@ internal static class ChooseFiles
         try
         {
             if ((args.Length == 4 || args.Length == 5) && args[0] == "--update") return InstallUpdate(args);
+            if (args.Length == 3 && args[0] == "--choose-folder")
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                using (var picker = new FolderBrowserDialog())
+                {
+                    picker.Description = "选择接收文件的保存目录";
+                    picker.ShowNewFolderButton = true;
+                    if (Directory.Exists(args[2])) picker.SelectedPath = args[2];
+                    DialogOwner owner = FindDialogOwner(args[1]);
+                    DialogResult result = owner == null ? picker.ShowDialog() : picker.ShowDialog(owner);
+                    using (var output = new StreamWriter(Console.OpenStandardOutput(),new UTF8Encoding(false)))
+                        output.WriteLine(new JavaScriptSerializer().Serialize(result == DialogResult.OK ? picker.SelectedPath : null));
+                }
+                return 0;
+            }
             if (args.Length == 2)
             {
                 if (args[0] == "--folder")

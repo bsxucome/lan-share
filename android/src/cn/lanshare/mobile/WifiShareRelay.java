@@ -28,6 +28,7 @@ final class WifiShareRelay implements AutoCloseable {
     private static final int MAX_REQUEST_BODY = 4 * 1024 * 1024;
     private final ServerSocket listener;
     private final SocketFactory wifiSockets;
+    private final Upstream secureUpstream;
     private final InetSocketAddress remote;
     private final String remoteHost;
     private final String remotePath;
@@ -37,8 +38,19 @@ final class WifiShareRelay implements AutoCloseable {
     private final ThreadPoolExecutor clients = new ThreadPoolExecutor(
             0, 12, 30, TimeUnit.SECONDS, new SynchronousQueue<>());
 
+    interface Upstream { Socket open() throws IOException; }
+
     WifiShareRelay(URL share, SocketFactory wifiSockets) throws IOException {
+        this(share,wifiSockets,null);
+    }
+
+    WifiShareRelay(URL share, Upstream secureUpstream) throws IOException {
+        this(share,null,secureUpstream);
+    }
+
+    private WifiShareRelay(URL share, SocketFactory wifiSockets, Upstream secureUpstream) throws IOException {
         this.wifiSockets = wifiSockets;
+        this.secureUpstream = secureUpstream;
         remote = new InetSocketAddress(InetAddress.getByName(share.getHost()), share.getPort());
         remoteHost = share.getAuthority();
         remotePath = share.getPath();
@@ -96,8 +108,8 @@ final class WifiShareRelay implements AutoCloseable {
                 return;
             }
             boolean responded = false;
-            try (Socket upstream = wifiSockets.createSocket()) {
-                upstream.connect(remote, 3500);
+            try (Socket upstream = secureUpstream == null ? wifiSockets.createSocket() : secureUpstream.open()) {
+                if (secureUpstream == null) upstream.connect(remote, 3500);
                 upstream.setSoTimeout(30000);
                 OutputStream outgoing = upstream.getOutputStream();
                 StringBuilder head = new StringBuilder(method).append(' ').append(path)

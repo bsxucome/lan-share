@@ -12,6 +12,7 @@
   const nativeOpenFiles = android && navigator.userAgent.includes("LanShareNativeOpenFiles/1");
   const nativeMessages = android && navigator.userAgent.includes("LanShareNativeMessages/1");
   const wifiDirect = android && navigator.userAgent.includes("LanShareWifiDirect/1");
+  const nativeSecure = android && navigator.userAgent.includes("LanShareSecure/1");
   const nativeSentFiles = new Map();
   const localFileToken = /^[0-9a-f]{32}$/;
   const escaped = {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"};
@@ -28,6 +29,8 @@
     back:'<path d="m12 5-7 7 7 7m-7-7h14"/>',
     exchange:'<path d="M4 8h16m-4-4 4 4-4 4M20 16H4m4-4-4 4 4 4"/>',
     info:'<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9h.01"/>',
+    lock:'<rect x="6" y="11" width="12" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4m-4 4v2"/>',
+    search:'<circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/>',
     wifi:'<path d="M3 8a15 15 0 0 1 18 0M6 12a10 10 0 0 1 12 0m-9 4a5 5 0 0 1 6 0m-3 4h.01"/>',
     send:'<path d="M4 12 20 4l-5 16-4-7-7-1zm7 1 9-9"/>',
     x:'<path d="m6 6 12 12M18 6 6 18"/>',
@@ -94,6 +97,15 @@
   let settingsNetworkExpanded = false;
   let homeScroll = 0;
   let homeMessageScroll = 0;
+  let nearbyExpanded = false;
+  let nearbyQuery = "";
+  let trustManagement = false;
+  let trustTab = "trusted";
+  let trustQuery = "";
+  let nearbyDialog = false;
+  let pairingDialog = "";
+  let pairingTrust = false;
+  let previousDiscoveryMode = "";
   let textSession = "";
   let messageList = [];
   let messageDraft = "";
@@ -140,7 +152,7 @@
         timeout = setTimeout(() => {
           if (controller) controller.abort();
           reject(new Error("连接超时"));
-        }, route === "/pick" ? 900000 : route === "/update/install" ? 240000 : 18000);
+        }, route === "/pick" || route === "/settings/directory" ? 900000 : route === "/update/install" ? 240000 : 18000);
       });
       const request = fetch(prefix + "/api" + route, {method,headers,body:payload,cache:"no-store",
         signal:controller ? controller.signal : undefined});
@@ -305,7 +317,7 @@
   }
 
   function syncMessageSession(state) {
-    const key = state.active ? (mobile ? prefix : state.url) : "";
+    const key = state.active ? (mobile ? prefix : state.shareId || state.url) : "";
     if (key === textSession) return;
     textSession = key;
     devicesOpen = false;
@@ -399,6 +411,117 @@
     return mode === "manual" ? "收到文件请求后，选择接收或拒绝" : "收到文件后自动保存到接收目录";
   }
 
+  function discoveryTime(until) {
+    const seconds = Math.max(0,Math.ceil((until-Date.now())/1000));
+    return String(Math.floor(seconds/60)).padStart(2,"0")+":"+String(seconds%60).padStart(2,"0");
+  }
+  function visibilityText(discovery) {
+    return discovery.mode === "public" ? "公开可见 · "+discoveryTime(discovery.until) : discovery.mode === "hidden" ? "隐藏设备" : "仅信任设备";
+  }
+  function discoveryRow(device,trusted) {
+    const connecting = current.discovery?.connecting === device.id;
+    const supported = device.kind === "phone";
+    return `<div class="discovery-row">${tile(device.kind === "computer" ? "monitor" : "phone")}<div class="discovery-device"><strong>${safe(device.name)}</strong><span>${safe(device.online ? device.ip : "离线")}</span></div>
+      <div class="discovery-actions">${trusted ? "" : button("屏蔽","discovery-block",{value:device.id,type:"quiet"})}
+      ${button(connecting ? "连接中" : supported ? "连接" : "电脑", "discovery-connect",{value:device.id,type:"soft",disabled:connecting || !device.online || !supported})}</div></div>`;
+  }
+  function matchesDevice(device,query) { return (device.name+" "+device.ip).toLowerCase().includes(query.trim().toLowerCase()); }
+  function discoveryDevices() {
+    const discovery = current.discovery;
+    if (!discovery) return "";
+    const others = discovery.others.filter(device => matchesDevice(device,nearbyQuery));
+    return `<div class="discovery-group-heading"><strong>已信任设备 <span>${discovery.trusted.length}</span></strong>${button("管理","discovery-manager",{type:"quiet"})}</div>
+      <div class="discovery-list">${discovery.trusted.length ? discovery.trusted.map(device => discoveryRow(device,true)).join("") : '<p class="discovery-empty">暂无信任设备</p>'}</div>
+      <div class="discovery-others"><button type="button" class="discovery-other-toggle" data-action="discovery-others" aria-expanded="${nearbyExpanded}" aria-controls="discovery-other-list">其他设备 <span>${discovery.others.length}</span>${icon("chevron")}</button>
+      <div id="discovery-other-list"${nearbyExpanded ? "" : " hidden"}><label class="discovery-search">${icon("search")}<input id="discovery-search" type="search" aria-label="搜索其他设备" placeholder="搜索设备昵称或 IP" value="${safe(nearbyQuery)}"></label>
+      <div class="discovery-other-list">${others.length ? others.map(device => discoveryRow(device,false)).join("") : '<p class="discovery-empty">暂无可用设备</p>'}</div></div></div>`;
+  }
+  function discoveryHeader() {
+    const discovery = current.discovery;
+    return `<div class="discovery-heading"><h2>附近设备</h2><button type="button" class="discovery-visibility${discovery.mode === "public" ? " public" : ""}" data-action="discovery-manager">${icon("lock")}<span data-discovery-visibility>${visibilityText(discovery)}</span></button></div>`;
+  }
+  function discoveryFooter(qr) {
+    const discovery = current.discovery;
+    return `<div class="discovery-bottom">${button(discovery.mode === "public" ? "关闭公开发现" : "发现新设备","discovery-mode",{value:discovery.mode === "public" ? "trusted" : "public",type:"soft",glyph:"qr"})}
+      ${qr ? button("连接码分享","start",{glyph:"code"}) : ""}</div>
+      ${discovery.error ? `<p class="discovery-error">${safe(discovery.error)}</p>` : ""}`;
+  }
+  function networkPicker(networks) {
+    const options = networks.map(entry => `<option value="${safe(entry.address)}" data-name="${safe(entry.name)}"${current.discovery?.address === entry.address ? " selected" : ""}>${safe(entry.name)} · ${safe(entry.address)}</option>`).join("");
+    return options ? `<label class="network-picker">
+      <span class="network-symbol" aria-hidden="true">${icon(networkGlyph(networks[0].name))}</span>
+      <span class="network-info" aria-hidden="true"><span class="network-name">${safe(networks[0].name)}</span><span class="network-address">${safe(networks[0].address)}</span></span>
+      <span class="network-switch" aria-hidden="true">切换${icon("down")}</span>
+      <select aria-label="局域网地址" id="adapter">${options}</select></label>` : '<p class="network-unavailable">连接 Wi-Fi 或有线网络后重试。</p>';
+  }
+  function trustManagerView() {
+    const discovery = current.discovery;
+    if (!discovery) return '<p class="network-unavailable">自动发现暂不可用</p>';
+    return `<div class="settings-row trust-visibility"><div class="settings-row-main"><h3>设备可见性</h3><p data-trust-visibility>${visibilityText(discovery)}</p></div>
+      <div class="settings-segment" role="group" aria-label="设备可见性">${[["trusted","仅信任设备"],["public","公开5分钟"],["hidden","隐藏"]].map(([key,label])=>button(label,"discovery-mode",{value:key,pressed:discovery.mode===key})).join("")}</div></div>
+      <div class="trust-toolbar"><div class="tabs" role="group" aria-label="设备状态">${button("已信任 "+discovery.trusted.length,"trust-tab",{value:"trusted",pressed:trustTab==="trusted"})}${button("已屏蔽 "+discovery.blocked.length,"trust-tab",{value:"blocked",pressed:trustTab==="blocked"})}</div>
+      <label class="discovery-search">${icon("search")}<input id="trust-search" type="search" aria-label="搜索管理设备" placeholder="搜索设备" value="${safe(trustQuery)}"></label></div><div id="trust-list"></div>`;
+  }
+  function syncTrustManager() {
+    const list = settingsPage.querySelector("#trust-list");
+    const discovery = current.discovery;
+    if (!list || !discovery) return;
+    const blocked = trustTab === "blocked";
+    const items = (blocked ? discovery.blocked : discovery.trusted).filter(device => matchesDevice(device,trustQuery));
+    const content = items.length ? items.map(device => `<div class="discovery-row">${tile(device.kind === "computer" ? "monitor" : "phone")}<div class="discovery-device"><strong>${safe(device.name)}</strong><span>${safe(device.online ? "在线 · "+device.ip : device.ip || "离线")}</span></div>
+      <div class="discovery-actions">${blocked ? button("解除屏蔽","discovery-unblock",{value:device.id}) : button("取消信任","discovery-revoke",{value:device.id})+button("屏蔽","discovery-block",{value:device.id,type:"quiet"})}</div></div>`).join("") : '<p class="discovery-empty">暂无设备</p>';
+    if (list.dataset.source !== content) {list.dataset.source=content;list.innerHTML=content;}
+    for (const control of settingsPage.querySelectorAll('[data-action="trust-tab"]')) {
+      const selected = control.dataset.value === trustTab;
+      control.setAttribute("aria-pressed",String(selected));
+      control.textContent = control.dataset.value === "trusted" ? "已信任 "+discovery.trusted.length : "已屏蔽 "+discovery.blocked.length;
+    }
+    for (const control of settingsPage.querySelectorAll('[data-action="discovery-mode"]')) control.setAttribute("aria-pressed",String(control.dataset.value===discovery.mode));
+    settingsPage.querySelector("[data-trust-visibility]").textContent = discovery.mode==="trusted" ? "仅已信任设备可发现本机" : visibilityText(discovery);
+  }
+  function updatePairingDialog() {
+    const pair = current.discovery?.pairing;
+    if (!pair) {
+      if (pairingDialog) {pairingDialog="";pairingTrust=false;if(dialog.open && dialog.querySelector(".pairing-verify")) dialog.close();}
+      return;
+    }
+    if (pairingDialog!==pair.id) {
+      pairingDialog=pair.id; pairingTrust=false;nearbyDialog=false;
+      dialogView("首次连接验证",`<div class="pairing-verify"><div class="pairing-peer">${tile(pair.kind==="computer"?"monitor":"phone")}<div><strong>${safe(pair.peer)}</strong><p>${safe(pair.ip)}</p></div></div>
+        <div class="pairing-code"><p>请核对两台设备显示的验证码</p><strong>${safe(pair.code.slice(0,3)+" "+pair.code.slice(3))}</strong><p id="pairing-time"></p></div>
+        <div class="pairing-trust"><label><input id="pairing-remember" type="checkbox">信任此设备，下次直接连接</label>${button("屏蔽","pairing-block",{type:"quiet"})}</div><p id="pairing-status" class="pairing-status"></p></div>`,
+        button("取消","pairing-cancel")+button("确认连接","pairing-confirm",{type:"primary"}));
+    }
+    if (!dialog.querySelector(".pairing-verify")) return;
+    dialog.querySelector("#pairing-time").textContent = Math.max(0,Math.ceil((pair.until-Date.now())/1000))+" 秒内有效";
+    dialog.querySelector("#pairing-status").textContent = pair.confirmed ? "已确认，等待对方确认" : "";
+    const confirm = dialog.querySelector('[data-action="pairing-confirm"]');
+    confirm.disabled=pair.confirmed;confirm.textContent=pair.confirmed?"已确认":"确认连接";
+    dialog.querySelector("#pairing-remember").disabled=pair.confirmed;
+  }
+  function openNearbyDialog() {
+    nearbyDialog=true;nearbyQuery="";
+    dialogView("附近设备",`<div class="nearby-dialog-content">${discoveryDevices()}${discoveryFooter(false)}</div>`,button("关闭","close"));
+  }
+  function refreshNearbyDialog() {
+    const body = dialog.querySelector(".nearby-dialog-content");
+    if (nearbyDialog && body && dialog.open) {
+      const input=body.querySelector("#discovery-search"), focused=input===document.activeElement;
+      const selection=focused?[input.selectionStart,input.selectionEnd]:null;
+      const content=discoveryDevices()+discoveryFooter(false);
+      if (body.dataset.source!==content) {body.dataset.source=content;body.innerHTML=content;
+        if(focused){const field=body.querySelector("#discovery-search");field?.focus({preventScroll:true});if(selection?.[0]!==null)try{field.setSelectionRange(...selection);}catch{}}}
+    }
+  }
+  async function discoveryAction(action,fields) {
+    current=await api("/discovery/"+action,"POST",fields);
+    syncMessageSession(current);
+    render();
+    syncTrustManager();
+    refreshNearbyDialog();
+    updatePairingDialog();
+  }
+
   function renderSettings() {
     const categories = [
       ["transfer","文件传输","exchange"],
@@ -417,16 +540,18 @@
             ${button("手动接收","settings-receive",{value:"manual",pressed:settingsData.receiveMode === "manual",disabled:settingsSaving})}
           </div></div>
         <div class="settings-row"><div class="settings-row-main"><h3>接收目录</h3><p class="settings-path" title="${safe(inbox)}">${safe(inbox || "下载\\局域网分享")}</p></div>
-          ${button("打开","settings-folder",{glyph:"folder"})}</div>
+          <div class="settings-actions">${settingsData.customInbox ? button("恢复默认","settings-reset-directory",{type:"quiet"}) : ""}
+          ${button("打开","settings-folder",{glyph:"folder"})}${button("更改","settings-directory",{type:"soft",disabled:settingsSaving})}</div></div>
         </div>`;
     } else if (settingsCategory === "devices") {
-      content = `<p class="settings-group-title">本机设备</p><div class="settings-rows">
+      content = trustManagement ? trustManagerView() : `<p class="settings-group-title">本机设备</p><div class="settings-rows">
         <div class="settings-row"><div class="settings-row-main"><h3>设备昵称</h3><p>其他设备在消息中看到的名称</p></div>
           <div class="settings-actions"><input class="settings-input" id="settings-nickname" aria-label="设备昵称" maxlength="24" value="${safe(settingsData.nickname ?? messageNickname)}" placeholder="我的电脑"${settingsSaving ? " disabled" : ""}>
           ${button("保存","settings-nickname",{disabled:settingsSaving})}</div></div>
         <div class="settings-row"><div class="settings-row-main"><h3>当前网络</h3><p id="settings-network-summary"></p></div>
           <button type="button" data-action="settings-network" aria-expanded="${settingsNetworkExpanded}" aria-controls="settings-network-details">${settingsNetworkExpanded ? "收起详情" : "查看详情"}</button></div>
-        <div class="settings-network-details" id="settings-network-details"${settingsNetworkExpanded ? "" : " hidden"}></div></div>`;
+        <div class="settings-network-details" id="settings-network-details"${settingsNetworkExpanded ? "" : " hidden"}></div>
+        <div class="settings-row"><div class="settings-row-main"><h3>信任设备管理</h3><p>设备可见性、已信任和屏蔽的设备</p></div>${button("管理","discovery-manager")}</div></div>`;
     } else {
       content = `<p class="settings-group-title">软件版本</p><div class="settings-rows">
         <div class="settings-row"><div class="settings-row-main"><h3>当前版本</h3><p class="settings-version">v${safe(current.version || "")}</p></div>
@@ -436,16 +561,17 @@
       <div class="settings-header-start">${button("返回","settings-back",{type:"settings-back",glyph:"back",iconOnly:true})}<h1>设置</h1></div>
       <div class="settings-brand"><img src="/icon.svg" width="24" height="24" alt="">局域网分享</div></div></header>
       <div class="body settings-layout"><nav class="settings-sidebar" aria-label="设置分类">${navigation}</nav>
-      <section class="settings-content" aria-labelledby="settings-heading"><h2 id="settings-heading">${selected[1]}</h2>${content}
+      <section class="settings-content" aria-labelledby="settings-heading"><h2 id="settings-heading">${trustManagement && settingsCategory==="devices" ? "信任设备管理" : selected[1]}</h2>${content}
       <div class="settings-feedback" role="status" aria-live="polite"></div></section></div>`;
     syncSettingsNetwork();
+    syncTrustManager();
   }
 
   function syncSettingsNetwork() {
     const summary = settingsPage.querySelector("#settings-network-summary");
     if (!summary || settingsPage.hidden) return;
     const networks = sortedNetworks();
-    const selectedAddress = current.active && current.url ? new URL(current.url).hostname : host.querySelector("#adapter")?.value || networks[0]?.address;
+    const selectedAddress = current.active && current.discovery?.address ? current.discovery.address : current.active && current.url ? new URL(current.url).hostname : host.querySelector("#adapter")?.value || networks[0]?.address;
     const network = networks.find(entry => entry.address === selectedAddress);
     summary.textContent = network ? `${network.name} · ${network.address}` : selectedAddress || "暂无可用局域网";
     const details = settingsPage.querySelector("#settings-network-details");
@@ -508,6 +634,7 @@
   async function openSettings() {
     applySettings(await api("/settings"));
     settingsCategory = "transfer";
+    trustManagement = false;
     settingsNetworkExpanded = false;
     homeScroll = window.scrollY;
     homeMessageScroll = host.querySelector(".message-list")?.scrollTop || 0;
@@ -524,6 +651,7 @@
     clearTimeout(settingsFeedbackTime);
     settingsPage.hidden = true;
     settingsPage.replaceChildren();
+    trustManagement = false;
     host.hidden = false;
     if (tab === "messages") unreadMessages = false;
     render();
@@ -539,29 +667,25 @@
     let panel;
     if (!active) {
       const networks = sortedNetworks();
-      const options = networks.map(entry => `<option value="${safe(entry.address)}" data-name="${safe(entry.name)}">${safe(entry.name)} · ${safe(entry.address)}</option>`).join("");
-      panel = `<section class="intro" aria-labelledby="start-heading">
+      if (current.discovery) panel = `<section class="discovery-card">${discoveryHeader()}${networkPicker(networks)}${discoveryDevices()}${discoveryFooter(Boolean(networks.length))}</section>`;
+      else panel = `<section class="intro" aria-labelledby="start-heading">
         <div class="intro-heading">${tile("devices")}<div><h2 id="start-heading">连接设备</h2><p>开启分享后，其他设备扫码加入</p></div></div>
-        ${options ? `<div class="network-choices">
+        ${networks.length ? `<div class="network-choices">
           <p class="network-label" aria-hidden="true">当前网络</p>
-          <label class="network-picker">
-            <span class="network-symbol" aria-hidden="true">${icon(networkGlyph(networks[0].name))}</span>
-            <span class="network-info" aria-hidden="true"><span class="network-name">${safe(networks[0].name)}</span><span class="network-address">${safe(networks[0].address)}</span></span>
-            <span class="network-switch" aria-hidden="true">切换${icon("down")}</span>
-            <select aria-label="局域网地址" id="adapter">${options}</select>
-          </label>
+          ${networkPicker(networks)}
           ${button("开启分享","start",{type:"primary"})}
         </div>` : `<div class="network-choices"><p class="network-unavailable">连接 Wi-Fi 或有线网络后重试。</p>${button("刷新","refresh",{type:"primary"})}</div>`}
       </section>`;
     } else {
-      const expanded = qrOpen ?? !linked;
+      const expanded = current.qrAvailable === false ? false : qrOpen ?? !linked;
       const devices = current.devices || [];
       panel = `<div class="workspace">
         <aside class="workspace-side" aria-label="连接与文件传输">
           <div class="pair">
             <button type="button" class="device-line device-count" data-action="devices" data-value="" aria-expanded="${devicesOpen}" aria-controls="connected-devices">${tile("phone")}<span class="device-count-info"><strong>${devices.length} 台设备</strong>
               <span class="device-status${devices.length ? " linked" : ""}">${devices.length ? "已连接" : "待扫码"}</span></span>${icon("chevron")}</button>
-            ${button("连接码","qr",{type:"pair-toggle",glyph:"code",expanded})}
+            <div class="pair-tools">${current.discovery ? button("添加设备","nearby-add",{type:"pair-toggle"}) : ""}
+            ${button("连接码","qr",{type:"pair-toggle",glyph:"code",expanded})}</div>
           </div>
           ${deviceList(devices)}
           <section class="send-card" aria-labelledby="transfer-heading">
@@ -672,10 +796,12 @@
     const next = JSON.stringify([receivedState, terminal, sessionEnded, networkDown, current.active, current.linked, current.url, current.peer, current.devices, devicesOpen,
       current.addresses, current.canUpdate, availableUpdate?.latest, qrOpen, tab, choosingNative, [...downloadClicks.keys()], [...nativeSentFiles],
       current.messageCount, messageList.map(message => message.id), unreadMessages, messageSending, messageNickname,
+      current.discovery, current.qrAvailable, nearbyExpanded, nearbyQuery,
       current.files.map(({offset, ...file}) => file), [...jobByKey.values()].map(job => job.id)]);
     if (next !== signature) {
       const focused = host.contains(document.activeElement) ? document.activeElement : null;
       const messageInput = focused?.id === "message-text" ? [focused.selectionStart,focused.selectionEnd] : null;
+      const nearbyInput = focused?.id === "discovery-search" ? [focused.selectionStart,focused.selectionEnd] : null;
       const oldMessages = host.querySelector(".message-list");
       const oldScroll = oldMessages?.scrollTop || 0;
       const bottom = !oldMessages || oldMessages.scrollHeight - oldScroll - oldMessages.clientHeight < 30;
@@ -713,6 +839,10 @@
         syncNetworkPicker(selector);
         if (address && focused === address) selector.focus({preventScroll:true});
       }
+      if (nearbyInput && host.querySelector("#discovery-search")) {
+        const input=host.querySelector("#discovery-search"); input.focus({preventScroll:true});
+        if(nearbyInput[0]!==null)input.setSelectionRange(...nearbyInput);
+      }
       if (key && host.querySelector(`[data-action="${key}"][data-value="${value}"]`)) {
         host.querySelector(`[data-action="${key}"][data-value="${value}"]`).focus({preventScroll:true});
       }
@@ -736,6 +866,8 @@
       const next = await api(route);
       if (current.linked !== next.linked || current.url !== next.url) qrOpen = null;
       current = next;
+      if (previousDiscoveryMode === "public" && next.discovery?.mode !== "public") nearbyExpanded=false;
+      previousDiscoveryMode=next.discovery?.mode || "";
       if (!mobile && !settingsSaving && typeof next.nickname === "string") messageNickname = next.nickname;
       receivedState = true;
       networkDown = false;
@@ -768,7 +900,13 @@
         jobByKey.clear();
       }
       render();
-      if (!settingsPage.hidden) syncSettingsNetwork();
+      if (!settingsPage.hidden) {syncSettingsNetwork();syncTrustManager();}
+      if (!mobile) {
+        const badge=host.querySelector("[data-discovery-visibility]");
+        if(badge && current.discovery)badge.textContent=visibilityText(current.discovery);
+        refreshNearbyDialog();
+        updatePairingDialog();
+      }
       if (mobile && terminal) document.getElementById("session-message-title").focus();
     }
   }
@@ -910,13 +1048,45 @@
       case "settings-back":
         return closeSettings();
       case "settings-category":
-        if (!["transfer","devices","updates"].includes(value) || settingsCategory === value) return;
+        if (!["transfer","devices","updates"].includes(value) || settingsCategory === value && !trustManagement) return;
         clearTimeout(settingsFeedbackTime);
         settingsCategory = value;
+        trustManagement = false;
         settingsNetworkExpanded = false;
         renderSettings();
         settingsPage.querySelector('[aria-current="page"]').focus({preventScroll:true});
         return;
+      case "discovery-manager":
+        if (dialog.open) {nearbyDialog=false;dialog.close();}
+        if (settingsPage.hidden) await openSettings();
+        settingsCategory="devices";trustManagement=true;trustTab="trusted";trustQuery="";
+        return renderSettings();
+      case "trust-tab":
+        trustTab=value;trustQuery="";
+        if (settingsPage.querySelector("#trust-search")) settingsPage.querySelector("#trust-search").value="";
+        return syncTrustManager();
+      case "discovery-mode":
+        nearbyExpanded=value==="public";
+        return discoveryAction("mode",{mode:value});
+      case "discovery-others":
+        nearbyExpanded=!nearbyExpanded;render();return refreshNearbyDialog();
+      case "discovery-connect":
+        return discoveryAction("connect",{id:value});
+      case "discovery-block":
+      case "discovery-revoke":
+      case "discovery-unblock":
+        await discoveryAction("manage",{id:value,action:action.slice("discovery-".length)});
+        if (!settingsPage.hidden) settingsFeedback(action==="discovery-block"?"已屏蔽设备":action==="discovery-revoke"?"已取消信任":"已解除屏蔽");
+        return;
+      case "nearby-add":
+        return openNearbyDialog();
+      case "pairing-confirm":
+        pairingTrust=dialog.querySelector("#pairing-remember")?.checked;
+        return discoveryAction("confirm",{id:pairingDialog,trust:pairingTrust});
+      case "pairing-cancel":
+      case "pairing-block":
+        await discoveryAction("cancel",{id:pairingDialog,block:action==="pairing-block"});
+        pairingDialog="";dialog.close();return;
       case "settings-receive":
         if (settingsData.receiveMode !== value) return savePageSettings({receiveMode:value});
         return;
@@ -929,6 +1099,37 @@
         } catch (error) {
           if (settingsCategory === "transfer") settingsFeedback(error.message,true);
         }
+        return;
+      }
+      case "settings-directory": {
+        if (settingsSaving) return;
+        settingsSaving = true;
+        try {
+          const result = await api("/settings/directory","POST",{});
+          applySettings(result);
+          if (settingsCategory === "transfer" && !settingsPage.hidden) {
+            settingsSaving = false;
+            renderSettings();
+            if (result.changed) settingsFeedback("设置已保存");
+          }
+        } catch (error) {
+          if (settingsCategory === "transfer") settingsFeedback(error.message,true);
+        } finally { settingsSaving = false; syncSettingsControls(); }
+        return;
+      }
+      case "settings-reset-directory": {
+        if (settingsSaving) return;
+        settingsSaving = true;
+        try {
+          applySettings(await api("/settings","POST",{receiveDirectory:null}));
+          if (settingsCategory === "transfer" && !settingsPage.hidden) {
+            settingsSaving = false;
+            renderSettings();
+            settingsFeedback("设置已保存");
+          }
+        } catch (error) {
+          if (settingsCategory === "transfer") settingsFeedback(error.message,true);
+        } finally { settingsSaving = false; syncSettingsControls(); }
         return;
       }
       case "settings-network": {
@@ -959,8 +1160,11 @@
         qrOpen = null;
         return render();
       case "qr":
+        if(current.qrAvailable===false)return dialogView("连接码分享","<p>开启后，持有连接码的浏览器设备可加入当前分享。浏览器连接采用原有 HTTP 传输。</p>",button("取消","close")+button("显示连接码","qr-enable",{type:"primary"}));
         qrOpen = !(qrOpen ?? !current.linked);
         return render();
+      case "qr-enable":
+        current=await api("/qr-enable","POST",{});qrOpen=true;dialog.close();return render();
       case "devices":
         devicesOpen = !devicesOpen;
         return render();
@@ -976,6 +1180,7 @@
         } catch (error) { return showNotice("地址已选中，可手动复制"); }
       }
       case "close":
+        nearbyDialog=false;
         return dialog.close();
       case "end":
         if (current.files.some(file => !["done","rejected"].includes(file.status))) return dialogView("结束分享？",
@@ -1026,7 +1231,7 @@
         return sendText();
       case "connection": {
         const ip = current.hostIp || (!wifiDirect ? location.hostname : "");
-        return dialogView("连接详情",`<div class="connection-detail"><span class="tile">${icon(current.peer ? "phone" : "monitor")}</span><div><strong>${safe(current.peer || "我的电脑")}</strong>${ip ? `<span class="connection-ip">${safe(ip)}</span>` : ""}</div><span class="connection-mode">${wifiDirect ? "Wi-Fi 直连" : "已连接"}</span></div><button type="button" class="connection-nickname" data-action="nickname" data-value=""><span>我的昵称</span><span>${safe(messageNickname || "自动分配")}${icon("chevron")}</span></button>`,"",true);
+        return dialogView("连接详情",`<div class="connection-detail"><span class="tile">${icon(current.peer ? "phone" : "monitor")}</span><div><strong>${safe(current.peer || "我的电脑")}</strong>${ip ? `<span class="connection-ip">${safe(ip)}</span>` : ""}</div><span class="connection-mode">${nativeSecure ? "加密直连" : wifiDirect ? "Wi-Fi 直连" : "已连接"}</span></div><button type="button" class="connection-nickname" data-action="nickname" data-value=""><span>我的昵称</span><span>${safe(messageNickname || "自动分配")}${icon("chevron")}</span></button>`,"",true);
       }
       case "nickname": {
         dialogView(mobile ? "我的昵称" : "设备昵称",`<input id="message-nickname" aria-label="设备昵称" maxlength="24" value="${safe(messageNickname)}" placeholder="自动分配昵称">`,(mobile ? "" : button("取消","close")) + button("保存","save-nickname",{type:"primary"}),mobile);
@@ -1073,11 +1278,23 @@
     } catch (error) {
       showNotice(error.message);
     } finally {
-      control.disabled = control.dataset.action === "message-send" && (messageSending || !messageDraft.trim() || !current.active || networkDown || terminal);
+      control.disabled = control.dataset.action === "pairing-confirm" ? Boolean(current.discovery?.pairing?.confirmed) :
+        control.dataset.action === "message-send" && (messageSending || !messageDraft.trim() || !current.active || networkDown || terminal);
     }
   });
   host.addEventListener("change", event => {
-    if (event.target.id === "adapter") syncNetworkPicker(event.target);
+    if (event.target.id === "adapter") {
+      syncNetworkPicker(event.target);
+      if (current.discovery) void discoveryAction("network",{address:event.target.value}).catch(error=>showNotice(error.message));
+    }
+  });
+  document.addEventListener("input",event=>{
+    if(event.target.id==="discovery-search"){nearbyQuery=event.target.value;render();refreshNearbyDialog();}
+    if(event.target.id==="trust-search"){trustQuery=event.target.value;syncTrustManager();}
+  });
+  dialog.addEventListener("cancel",event=>{
+    if(pairingDialog){event.preventDefault();void handle("pairing-cancel","").catch(error=>showNotice(error.message));}
+    else nearbyDialog=false;
   });
   host.addEventListener("input", event => {
     if (event.target.id !== "message-text") return;

@@ -46,6 +46,10 @@ final class PhoneShareServer implements AutoCloseable {
     private final boolean wifi;
     private final ServerSocket listener;
     private final String host;
+    private final boolean secure;
+    private ServerSocket qrListener;
+    private String qrHost;
+    private final Map<Integer,PeerIdentity> securePeers = new ConcurrentHashMap<>();
     private final String prefix = "/s/" + randomId() + randomId().substring(0, 16);
     private final Map<String, Entry> files = new LinkedHashMap<>();
     private final Map<String, Entry> uploads = new LinkedHashMap<>();
@@ -59,6 +63,10 @@ final class PhoneShareServer implements AutoCloseable {
     private volatile boolean active = true;
     private volatile long lastSeen;
     private volatile String peer = "对方设备";
+    private static final class PeerIdentity {
+        final String id,ip;
+        PeerIdentity(String id,String ip){this.id=id;this.ip=ip;}
+    }
 
     static final class Peer {
         final String name, ip, kind;
@@ -106,20 +114,43 @@ final class PhoneShareServer implements AutoCloseable {
     }
 
     PhoneShareServer(Context context, InetAddress address, int prefixLength, boolean wifi) throws IOException {
+        this(context,address,prefixLength,wifi,false);
+    }
+
+    PhoneShareServer(Context context, InetAddress address, int prefixLength, boolean wifi, boolean secure) throws IOException {
         app = context.getApplicationContext();
         resolver = app.getContentResolver();
         this.address = address;
         this.prefixLength = prefixLength;
         this.wifi = wifi;
+        this.secure = secure;
         listener = new ServerSocket();
-        listener.bind(new InetSocketAddress(0), 16);
-        host = address.getHostAddress() + ":" + listener.getLocalPort();
-        Thread thread = new Thread(this::accept, "LanShare-Host");
+        InetAddress bound = secure ? InetAddress.getByName("127.0.0.1") : address;
+        listener.bind(secure ? new InetSocketAddress(bound,0) : new InetSocketAddress(0), 16);
+        host = bound.getHostAddress() + ":" + listener.getLocalPort();
+        startListener(listener,host);
+    }
+
+    private void startListener(ServerSocket server,String expectedHost) {
+        Thread thread = new Thread(() -> accept(server,expectedHost), "LanShare-Host");
         thread.setDaemon(true);
         thread.start();
     }
 
-    String url() { return "http://" + host + prefix; }
+    synchronized void enableQr() throws IOException {
+        if (!secure || qrListener != null) return;
+        if (!active) throw new IOException("分享已结束");
+        qrListener = new ServerSocket();
+        try { qrListener.bind(new InetSocketAddress(address,0),16); }
+        catch(IOException error){qrListener.close();qrListener=null;throw error;}
+        qrHost = address.getHostAddress()+":"+qrListener.getLocalPort();
+        startListener(qrListener,qrHost);
+    }
+    String url() { return "http://" + (qrHost == null ? host : qrHost) + prefix; }
+    String internalUrl() { return "http://" + host + prefix; }
+    boolean secureOnly() { return secure && qrHost == null; }
+    boolean listening(){return !listener.isClosed();}
+    void associate(int port,String id,String ip){securePeers.put(port,new PeerIdentity(id,ip));}
     boolean linked() { return active && lastSeen != 0 && System.currentTimeMillis() - lastSeen < 11000; }
     String peer() { return peer; }
     boolean isWifi() { return wifi; }
@@ -138,7 +169,7 @@ final class PhoneShareServer implements AutoCloseable {
         return messageSenders.get(owner);
     }
 
-    private synchronized void recordPeer(Uri request, String ip, String userAgent) {
+    private synchronized void recordPeer(Uri request, String ip, String userAgent,PeerIdentity securePeer) {
         if (!active) return;
         String client = request.getQueryParameter("client");
         String nickname = request.getQueryParameter("nickname");
@@ -147,7 +178,7 @@ final class PhoneShareServer implements AutoCloseable {
             kind = userAgent != null && userAgent.contains("Android") ? "android-web" : userAgent != null && userAgent.contains("iPhone") ? "ios" : "browser";
         }
         if (client != null && client.matches("[a-f0-9]{24}")) {
-            String owner = "client:" + client;
+            String owner = securePeer == null ? "client:" + client : "native:" + securePeer.id;
             int sender = senderNumber(owner);
             String name = validNickname(nickname) ? nickname.trim() : "";
             if (name.isEmpty()) name = String.format(java.util.Locale.ROOT,"设备 %02d",sender);
@@ -192,7 +223,8 @@ final class PhoneShareServer implements AutoCloseable {
     }
 
     synchronized void sendText(String text) throws IOException {
-        try { addMessage("host", randomId().substring(0, 24), text, address.getHostAddress(), nickname(app)); }
+        String name=nickname(app);if(secure&&name.isEmpty())name=android.os.Build.MODEL;
+        try { addMessage("host", randomId().substring(0, 24), text, address.getHostAddress(), name); }
         catch (BadRequest error) { throw new IOException(error.getMessage()); }
     }
 
@@ -235,18 +267,18 @@ final class PhoneShareServer implements AutoCloseable {
         files.put(file.id, file);
     }
 
-    private void accept() {
-        while (!listener.isClosed()) {
+    private void accept(ServerSocket server,String expectedHost) {
+        while (!server.isClosed()) {
             try {
-                Socket socket = listener.accept();
+                Socket socket = server.accept();
                 sockets.add(socket);
-                try { clients.execute(() -> serve(socket)); }
+                try { clients.execute(() -> serve(socket,expectedHost)); }
                 catch (RejectedExecutionException stopped) { closeSocket(socket); sockets.remove(socket); }
             } catch (IOException stopped) { return; }
         }
     }
 
-    private void serve(Socket socket) {
+    private void serve(Socket socket,String expectedHost) {
         try (Socket client = socket) {
             client.setSoTimeout(20000);
             if (!client.getInetAddress().isLoopbackAddress()
@@ -259,12 +291,14 @@ final class PhoneShareServer implements AutoCloseable {
             String[] request = line.split(" ", -1);
             if (request.length != 3 || !("HTTP/1.1".equals(request[2]) || "HTTP/1.0".equals(request[2]))) return;
             Map<String, String> headers = WifiShareRelay.readHeaders(input, 16384 - line.length() - 2);
-            if (!host.equals(headers.get("host")) || headers.containsKey("transfer-encoding")) {
+            if (!expectedHost.equals(headers.get("host")) || headers.containsKey("transfer-encoding")) {
                 respond(output, 403, "仅允许局域网设备访问");
                 return;
             }
             String method = request[0];
             String route = request[1].split("\\?", 2)[0];
+            PeerIdentity securePeer = client.getInetAddress().isLoopbackAddress() ? securePeers.get(client.getPort()) : null;
+            String peerIp = securePeer == null ? client.getInetAddress().getHostAddress() : securePeer.ip;
             int asset = asset(route);
             if (asset >= 0 && ("GET".equals(method) || "HEAD".equals(method))) {
                 try (InputStream body = app.getAssets().open("lan-web-" + ASSETS[asset])) {
@@ -285,7 +319,7 @@ final class PhoneShareServer implements AutoCloseable {
                     lastSeen = System.currentTimeMillis();
                     String ua = headers.get("user-agent");
                     if (ua != null) peer = ua.contains("Android") || ua.contains("iPhone") ? "另一台手机" : "对方设备";
-                    recordPeer(Uri.parse(request[1]),client.getInetAddress().getHostAddress(),ua);
+                    recordPeer(Uri.parse(request[1]),peerIp,ua,securePeer);
                 }
                 sendJson(output, 200, state());
                 return;
@@ -298,7 +332,7 @@ final class PhoneShareServer implements AutoCloseable {
                 if ("/messages".equals(operation) && ("GET".equals(method) || "POST".equals(method))) {
                     String key = Uri.parse(request[1]).getQueryParameter("client");
                     if (key == null || !key.matches("[a-f0-9]{24}")) throw new BadRequest(400, "消息身份无效");
-                    String owner = "client:" + key;
+                    String owner = securePeer == null ? "client:" + key : "native:" + securePeer.id;
                     if ("GET".equals(method)) sendJson(output, 200, messageState(owner));
                     else {
                         int count = bodySize(headers, 65536);
@@ -310,7 +344,7 @@ final class PhoneShareServer implements AutoCloseable {
                         Object nickname = data.opt("nickname");
                         if (nickname != null && !(nickname instanceof String)) throw new BadRequest(400, "设备昵称无效");
                         Message message = addMessage(owner, data.optString("id", ""), (String) text,
-                                client.getInetAddress().getHostAddress(), nickname == null ? "" : (String) nickname);
+                                peerIp, nickname == null ? "" : (String) nickname);
                         sendJson(output, 200, new JSONObject().put("message", messageView(message, owner)));
                     }
                     return;
@@ -345,6 +379,7 @@ final class PhoneShareServer implements AutoCloseable {
         } catch (JSONException ignored) {
         } finally {
             sockets.remove(socket);
+            securePeers.remove(socket.getPort());
         }
     }
 
@@ -577,6 +612,7 @@ final class PhoneShareServer implements AutoCloseable {
     @Override public void close() {
         end();
         try { listener.close(); } catch (IOException ignored) {}
+        if(qrListener!=null)try{qrListener.close();}catch(IOException ignored){}
         clients.shutdown();
     }
 

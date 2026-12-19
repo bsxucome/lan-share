@@ -87,7 +87,7 @@ final class PhoneHostView extends LinearLayout {
         this.open = open;
         setOrientation(VERTICAL);
         setBackgroundColor(SURFACE);
-        showCode();
+        if (share.secureOnly()) showTransfers(); else showCode();
     }
 
     @Override protected void onAttachedToWindow() {
@@ -189,6 +189,8 @@ final class PhoneHostView extends LinearLayout {
     }
 
     private void showCode() {
+        try { share.enableQr(); }
+        catch (java.io.IOException error) { Toast.makeText(getContext(),"暂时无法开启连接码分享",Toast.LENGTH_SHORT).show(); return; }
         code = true;
         messageScroll = null;
         displayedPeerCount = -1;
@@ -276,6 +278,13 @@ final class PhoneHostView extends LinearLayout {
         footer.addView(stop, new LayoutParams(-1, dp(44)));
         addView(footer, new LayoutParams(-1, dp(114)));
         updateCodeStatus(share.connectedPeers().size());
+    }
+
+    void openCode() {
+        if (!share.secureOnly()) { showCode(); return; }
+        new android.app.AlertDialog.Builder(getContext()).setTitle("连接码分享")
+                .setMessage("开启后，持有连接码的浏览器设备可加入当前分享。浏览器使用 HTTP 传输。")
+                .setNegativeButton("取消",null).setPositiveButton("显示连接码",(dialog,which)->showCode()).show();
     }
 
     private void updateCodeStatus(int count) {
@@ -462,7 +471,9 @@ final class PhoneHostView extends LinearLayout {
         Button nickname=button("我的昵称  ·  "+(currentName.isEmpty()?"自动分配":currentName),false,() -> {sheet.dialog.dismiss();editNickname();});
         nickname.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);sheet.body.addView(nickname,new LayoutParams(-1,dp(44)));
         LinearLayout actions=new LinearLayout(getContext());
-        Button qr=button("连接码",false,() -> {sheet.dialog.dismiss();showCode();});
+        Button add=button("添加设备",false,() -> {sheet.dialog.dismiss();leave.run();});
+        sheet.body.addView(add,new LayoutParams(-1,dp(44)));
+        Button qr=button("连接码",false,() -> {sheet.dialog.dismiss();openCode();});
         Button finish=button("结束分享",true,() -> {sheet.dialog.dismiss();end.run();});
         LayoutParams qrSpace=new LayoutParams(0,dp(44),1);qrSpace.rightMargin=dp(8);actions.addView(qr,qrSpace);actions.addView(finish,new LayoutParams(0,dp(44),1));
         LayoutParams actionsSpace=new LayoutParams(-1,-2);actionsSpace.topMargin=dp(10);sheet.body.addView(actions,actionsSpace);

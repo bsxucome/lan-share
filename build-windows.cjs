@@ -23,6 +23,7 @@ const assets = Object.fromEntries(assetFiles.map(file => [file,path.join(__dirna
 assets["Node.js-LICENSE.txt"] = path.join(__dirname,"licenses","Node.js-LICENSE.txt");
 assets["LanSharePicker.exe"] = picker;
 assets["package.json"] = path.join(__dirname, "package.json");
+assets["discovery.cjs"] = path.join(__dirname, "discovery.cjs");
 
 function run(args, executable = process.execPath) {
   const operation = spawnSync(executable,args,{stdio:"inherit",windowsHide:true});

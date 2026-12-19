@@ -136,7 +136,7 @@ final class PeerDiscovery implements AutoCloseable {
         final boolean initiator;
         final long until=System.currentTimeMillis()+PAIR_TIMEOUT;
         volatile String code;
-        volatile boolean confirmed,remember,automatic;
+        volatile boolean confirmed,remember,automatic,cancelled;
         Pair(String id,Device peer,SSLSocket socket,boolean initiator){this.id=id;this.peer=peer;this.socket=socket;this.initiator=initiator;}
     }
 
@@ -165,7 +165,7 @@ final class PeerDiscovery implements AutoCloseable {
         Pair p=pair;
         return object("mode",publicNow()?"public":mode,"visibility",mode,"until",until,"ready",server!=null&&udp!=null,"error",error,"trusted",a,"others",b,"blocked",c,
                 "connecting",p==null?requestedPeer:p.peer.id,
-                "pairing",p==null||p.code==null||p.automatic?JSONObject.NULL:object("id",p.id,"peer",p.peer.name,"ip",p.peer.ip,"kind",p.peer.kind,"code",p.code,"until",p.until,"confirmed",p.confirmed,"trust",p.remember));
+                "pairing",p==null||p.code==null||p.automatic||p.cancelled?JSONObject.NULL:object("id",p.id,"peer",p.peer.name,"ip",p.peer.ip,"kind",p.peer.kind,"code",p.code,"until",p.until,"confirmed",p.confirmed,"trust",p.remember));
     }
     synchronized void makeDiscoverable(boolean value){
         until=value&&host.hosting()?System.currentTimeMillis()+300000:0;
@@ -178,7 +178,7 @@ final class PeerDiscovery implements AutoCloseable {
     }
     synchronized void endHosting(){
         until=0;
-        if(pair!=null&&!pair.initiator)closeSocket(pair.socket);
+        if(pair!=null&&!pair.initiator)cancelPair(pair);
         refresh();
     }
     private boolean publicNow(){return System.currentTimeMillis()<until;}
@@ -191,7 +191,8 @@ final class PeerDiscovery implements AutoCloseable {
         if("unblock".equals(action))blocked.remove(id);
         else{trusted.remove(id);if("block".equals(action)){blocked.put(id,d);seen.remove(id);
             for(Map.Entry<String,Grant> entry:grants.entrySet())if(entry.getValue().peer.equals(id))grants.remove(entry.getKey());
-            for(Map.Entry<Socket,String> entry:sockets.entrySet())if(id.equals(entry.getValue()))closeSocket(entry.getKey());}}
+            if(pair!=null&&id.equals(pair.peer.id))cancelPair(pair);
+            for(Map.Entry<Socket,String> entry:sockets.entrySet())if(id.equals(entry.getValue()))closeInBackground(entry.getKey());}}
         saveLists();
     }
 
@@ -331,7 +332,7 @@ final class PeerDiscovery implements AutoCloseable {
             socket=connect(peer);
             synchronized(this){if(pair!=null)throw new IOException("正在连接其他设备");connecting=new Pair(random(),peer,socket,true);pair=connecting;}
             pairing(connecting,null);
-        }catch(Exception e){error="连接未完成，请重新连接";android.util.Log.d("LanShare","发现连接未完成: "+e.getClass().getSimpleName());}
+        }catch(Exception e){if(connecting==null||!connecting.cancelled)error="连接未完成，请重新连接";android.util.Log.d("LanShare","发现连接未完成: "+e.getClass().getSimpleName());}
         finally{if(socket!=null){sockets.remove(socket);closeSocket(socket);}synchronized(this){requestedPeer="";if(pair==connecting)pair=null;}}
     }
     private void incoming(SSLSocket socket){
@@ -373,7 +374,8 @@ final class PeerDiscovery implements AutoCloseable {
         current.code=codeFor(id,current.initiator?identity.id:peer.id,current.initiator?peer.id:identity.id,current.initiator?nonce:remoteNonce,current.initiator?remoteNonce:nonce);
         if(trustedPeer&&first.optBoolean("trusted")){current.automatic=true;confirm(id,true);}
         if(!"confirm".equals(readFrame(socket).optString("op")))throw new IOException("对方取消连接");
-        while(!current.confirmed&&System.currentTimeMillis()<current.until&&!socket.isClosed())Thread.sleep(100);
+        while(!current.confirmed&&!current.cancelled&&System.currentTimeMillis()<current.until&&!socket.isClosed())Thread.sleep(100);
+        if(current.cancelled)throw new IOException("连接已取消");
         if(!current.confirmed||socket.isClosed())throw new IOException("连接验证已超时");
         if(!current.initiator){
             Share share=host.openHost(network);
@@ -389,21 +391,31 @@ final class PeerDiscovery implements AutoCloseable {
                     !"http".equals(endpoint.getProtocol())||!"127.0.0.1".equals(endpoint.getHost())||
                     endpoint.getUserInfo()!=null||endpoint.getQuery()!=null||endpoint.getRef()!=null||!endpoint.getPath().matches("/s/[a-f0-9]{48}")||
                     endpoint.getPort()<1||endpoint.getPort()>65535)throw new IOException("分享地址无效");
+            if(current.cancelled)throw new IOException("连接已取消");
             host.openedClient(new Link(this,peer,grant,url));
             writeFrame(socket,object("op","ack"));
         }
-        if(current.remember)synchronized(this){trusted.put(peer.id,peer);saveLists();}
+        if(current.remember)synchronized(this){if(!current.cancelled&&!blocked.containsKey(peer.id)){trusted.put(peer.id,peer);saveLists();}}
     }
     synchronized void confirm(String id,boolean remember)throws IOException{
         Pair p=pair;
-        if(p==null||!p.id.equals(id)||p.code==null||p.confirmed||System.currentTimeMillis()>=p.until)throw new IOException("验证已失效");
+        if(p==null||!p.id.equals(id)||p.code==null||p.confirmed||p.cancelled||System.currentTimeMillis()>=p.until)throw new IOException("验证已失效");
         writeFrame(p.socket,object("op","confirm"));
         p.remember=remember;p.confirmed=true;
     }
     synchronized void cancel(String id,boolean block){
         Pair p=pair;if(p==null||!p.id.equals(id))return;
         if(block){trusted.remove(p.peer.id);seen.remove(p.peer.id);blocked.put(p.peer.id,p.peer);saveLists();}
-        closeSocket(p.socket);
+        cancelPair(p);
+    }
+    private void cancelPair(Pair p){
+        if(p.cancelled)return;
+        p.cancelled=true;
+        closeInBackground(p.socket);
+    }
+    private void closeInBackground(Socket socket){
+        try{scheduler.execute(()->closeSocket(socket));}
+        catch(RejectedExecutionException ignored){/* Network shutdown closes the remaining sockets. */}
     }
     private void tunnel(SSLSocket socket,String peer,String grantId)throws Exception{
         Grant grant=grants.get(grantId);

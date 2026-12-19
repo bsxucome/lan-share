@@ -1696,7 +1696,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onDestroy() {
         discoveryHandler.removeCallbacks(discoveryTick);
-        if(discovery!=null)discovery.close();
+        if(discovery!=null)connector.execute(discovery::close);
         if(verifySheet!=null){shownPair="";verifySheet.dialog.dismiss();}
         if (updater != null) updater.close();
         closeCamera();

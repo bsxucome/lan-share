@@ -6,6 +6,7 @@ const fsp = require("node:fs/promises");
 const { randomBytes, createHash } = require("node:crypto");
 const { execFile, spawn } = require("node:child_process");
 const { promisify } = require("node:util");
+const { Readable } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 const sea = require("node:sea");
 const {Discovery,localSubnet} = sea.isSea() ? (() => {
@@ -21,7 +22,8 @@ const desktopWindow = launchBrowser && process.platform === "win32" && sea.isSea
 const appVersion = sea.isSea() ? JSON.parse(Buffer.from(sea.getAsset("package.json")).toString()).version : require("./package.json").version;
 const releaseApi = "https://api.github.com/repos/bsxucome/lan-share/releases";
 const releaseBase = "https://github.com/bsxucome/lan-share/releases/download/";
-let updating = false;
+const updateIdleTimeout = 30000;
+let desktopUpdate;
 let closeDesktopWindow;
 let desktopWindowPid;
 const defaultInbox = path.join(process.env.LAN_SHARE_INBOX || path.join(os.homedir(), "Downloads"), "局域网分享");
@@ -196,6 +198,7 @@ function requestJoinedShare(share, operation, method, supplied, onResponse, sock
 }
 
 async function connectByAddress(address, network) {
+  if (updateInProgress()) throw new RequestError(409,"正在更新，请稍候");
   if (session || joinedShare || changingSession || joining || discovery?.pair) throw new RequestError(409,"请先结束当前分享或连接");
   let url;
   try { url = new URL(address); } catch {}
@@ -438,6 +441,7 @@ function state(active, admin) {
     addresses: admin ? interfaces() : undefined,
     version: admin ? appVersion : undefined,
     canUpdate: admin ? desktopWindow : undefined,
+    update: admin ? updateView() : undefined,
     receiveMode: admin ? settings.receiveMode : undefined,
     nickname: admin ? settings.nickname ?? null : undefined,
     discovery: admin && discovery ? {...discovery.snapshot(), address:discovery.adapter?.address,error:discoveryError} : undefined,
@@ -525,7 +529,7 @@ function stillActive(active) {
 }
 
 async function beginShare(address, secure = false, showQr = false) {
-  if (updating) throw new RequestError(409, "正在安装更新，请稍候");
+  if (updateInProgress()) throw new RequestError(409, "正在更新，请稍候");
   if (session || changingSession || joinedShare || joining || discovery?.pair) throw new RequestError(409, "请先结束当前分享或连接");
   const adapter = interfaces().find(item => item.address === address);
   if (!adapter) throw new RequestError(400, "请选择可用的局域网地址");
@@ -654,9 +658,23 @@ function versions(value) {
   return value.split(".").reduce((number, part) => number * 1000 + Number(part), 0);
 }
 
-async function checkUpdate() {
+function updateInProgress() {
+  return desktopUpdate && desktopUpdate.phase !== "failed" && desktopUpdate.phase !== "cancelled";
+}
+
+function updateView() {
+  if (!desktopUpdate) return;
+  const {controller, ...view} = desktopUpdate;
+  return view;
+}
+
+async function checkUpdate(signal) {
   try {
-    const response = await fetch(releaseApi + "/latest", {headers: {Accept: "application/vnd.github+json", "User-Agent": "LanShare"}, signal: AbortSignal.timeout(12000)});
+    const checkTimeout = AbortSignal.timeout(12000);
+    const response = await fetch(releaseApi + "/latest", {
+      headers: {Accept: "application/vnd.github+json", "User-Agent": "LanShare"},
+      signal: signal ? AbortSignal.any([signal, checkTimeout]) : checkTimeout,
+    });
     if (!response.ok) throw new Error("GitHub " + response.status);
     const release = await response.json();
     const latest = String(release.tag_name).replace(/^v/, "");
@@ -672,17 +690,28 @@ async function checkUpdate() {
   }
 }
 
-async function downloadUpdate(release, file) {
+async function downloadUpdate(release, file, job) {
   const sources = [release.url];
   if (Number.isSafeInteger(release.assetId) && release.assetId > 0) {
     sources.push(`${releaseApi}/assets/${release.assetId}`);
   }
   let verificationError;
-  for (const url of sources) {
+  let stalled = false;
+  for (const [index, url] of sources.entries()) {
+    job.controller.signal.throwIfAborted();
+    Object.assign(job, {phase: "downloading", received: 0, size: release.size, attempt: index + 1});
+    const idle = new AbortController();
+    const signal = AbortSignal.any([job.controller.signal, idle.signal]);
+    let timer;
+    const resetIdleTimer = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => idle.abort(), updateIdleTimeout).unref();
+    };
+    resetIdleTimer();
     try {
       const response = await fetch(url, {
         headers: {Accept: "application/octet-stream", "User-Agent": "LanShare"},
-        signal: AbortSignal.timeout(180000),
+        signal,
       });
       if (!response.ok || !response.body || !response.url.startsWith("https://")) {
         await response.body?.cancel().catch(() => {});
@@ -690,61 +719,78 @@ async function downloadUpdate(release, file) {
       }
       const hash = createHash("sha256");
       let size = 0;
-      await pipeline(response.body, async function* (source) {
+      await pipeline(Readable.fromWeb(response.body,{signal}), async function* (source) {
         for await (const chunk of source) {
           size += chunk.length;
           if (size > release.size) throw new RequestError(502, "安装包大小与发布信息不符");
           hash.update(chunk);
+          if (chunk.length) {
+            job.received = size;
+            resetIdleTimer();
+          }
           yield chunk;
         }
-      }, fs.createWriteStream(file, {flags: "wx"}));
+      }, fs.createWriteStream(file, {flags: "wx"}), {signal});
+      job.phase = "verifying";
       if (size !== release.size) throw new RequestError(502, "安装包下载不完整");
       if ("sha256:" + hash.digest("hex") !== release.digest) throw new RequestError(502, "安装包校验失败");
       return;
     } catch (error) {
+      job.controller.signal.throwIfAborted();
       if (["open", "write", "close"].includes(error.syscall)) throw error;
       if (error instanceof RequestError) verificationError = error;
+      if (idle.signal.aborted) stalled = true;
       console.error("更新下载失败", new URL(url).hostname, error.cause?.code || error.code || error.message);
       await fsp.rm(file, {force: true});
+    } finally {
+      clearTimeout(timer);
     }
   }
   if (verificationError) throw verificationError;
+  if (stalled) throw new RequestError(503, "下载长时间未收到数据，可重试或手动下载安装包");
   throw new RequestError(503, "无法从 GitHub 下载安装包，请稍后重试");
 }
 
-async function installUpdate(expected) {
+function startUpdate() {
   if (!desktopWindow) throw new RequestError(409, "请在 Windows 应用窗口中安装更新");
   if (session || changingSession || joinedShare || joining || discovery?.pair) throw new RequestError(409, "请先结束分享或连接再更新");
-  if (updating) throw new RequestError(409, "正在下载更新");
-  updating = true;
+  if (updateInProgress()) throw new RequestError(409, "正在更新");
+  desktopUpdate = {id: (desktopUpdate?.id || 0) + 1, phase: "checking", controller: new AbortController()};
+  return desktopUpdate;
+}
+
+async function installUpdate(expected, job) {
   let temporary;
-  let launched = false;
   let failureMessage = "无法在 Windows 临时目录保存安装包，请检查磁盘空间和目录权限";
   try {
-    const release = await checkUpdate();
+    const release = await checkUpdate(job.controller.signal);
     if (!release.url || release.latest !== expected) throw new RequestError(409, "版本已变化，请重新检查更新");
+    job.controller.signal.throwIfAborted();
     temporary = await fsp.mkdtemp(path.join(os.tmpdir(), "LanShareUpdate-"));
     const file = path.join(temporary, release.name);
-    await downloadUpdate(release, file);
+    await downloadUpdate(release, file, job);
     const helper = path.join(temporary, "LanSharePicker.exe");
     await fsp.writeFile(helper, Buffer.from(sea.getAsset("LanSharePicker.exe")), {flag: "wx"});
+    job.controller.signal.throwIfAborted();
+    job.phase = "installing";
     failureMessage = "无法启动 Windows 更新助手，请重试或手动运行新版安装包";
     await new Promise((resolve, reject) => {
       const child = spawn(helper, ["--update", String(process.pid), file, release.latest, process.execPath], {detached: true, stdio: "ignore", windowsHide: true});
       child.once("error", reject);
       child.once("spawn", () => {child.unref(); resolve();});
     });
-    launched = true;
   } catch (error) {
-    if (error instanceof RequestError) throw error;
-    console.error("更新准备失败", error.code || error.message);
-    throw new RequestError(503, failureMessage);
-  } finally {
-    if (!launched) {
-      if (temporary) await fsp.rm(temporary, {recursive: true, force: true}).catch(() => {});
-      updating = false;
+    if (temporary) await fsp.rm(temporary, {recursive: true, force: true}).catch(() => {});
+    if (job.controller.signal.aborted) {
+      job.phase = "cancelled";
+      return;
     }
+    console.error("更新准备失败", error.code || error.message);
+    job.error = error instanceof RequestError ? error.message : failureMessage;
+    job.phase = "failed";
+    return;
   }
+  closeDesktopWindow?.();
 }
 
 async function pickFiles() {
@@ -1018,6 +1064,7 @@ async function api(active, admin, route, req, res) {
       if (typeof fields.enabled !== "boolean") throw new RequestError(400,"无效操作");
       discovery.setTrustedDiscovery(fields.enabled);
     } else if (route === "/discovery/connect" && method === "POST") {
+      if (updateInProgress()) throw new RequestError(409,"正在更新，请稍候");
       if (session || joinedShare || joining || changingSession || discovery.pair) throw new RequestError(409,"请先结束当前分享或连接");
       if (!discovery.devices.has(fields.id)) throw new RequestError(404,"设备已离线");
       discoveryError = "";
@@ -1046,9 +1093,18 @@ async function api(active, admin, route, req, res) {
   if (admin && route === "/update/check" && method === "GET") return json(res, 200, await checkUpdate());
   if (admin && route === "/update/install" && method === "POST") {
     const {version} = await readJson(req);
-    await installUpdate(version);
-    res.once("finish", () => { if (closeDesktopWindow) closeDesktopWindow(); });
-    return json(res, 200, {installing: true});
+    const job = startUpdate();
+    json(res, 202, {update: updateView()});
+    void installUpdate(version, job);
+    return;
+  }
+  if (admin && route === "/update/cancel" && method === "POST") {
+    const {id} = await readJson(req);
+    if (desktopUpdate?.id === id && ["checking", "downloading", "verifying"].includes(desktopUpdate.phase)) {
+      desktopUpdate.phase = "cancelling";
+      desktopUpdate.controller.abort();
+    }
+    return json(res, 200, {update: updateView()});
   }
   if (route === "/state" && method === "GET") {
     if (!admin && active && !active.closing) recordDevice(active, req);

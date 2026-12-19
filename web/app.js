@@ -95,6 +95,7 @@
   let dragDepth = 0;
   let availableUpdate = null;
   let checkingUpdate = false;
+  let watchedUpdate;
   let settingsCategory = "transfer";
   let settingsData = null;
   let settingsSaving = false;
@@ -161,7 +162,7 @@
         timeout = setTimeout(() => {
           if (controller) controller.abort();
           reject(new Error("连接超时"));
-        }, route === "/pick" || route === "/settings/directory" ? 900000 : route === "/update/install" ? 390000 : 18000);
+        }, route === "/pick" || route === "/settings/directory" ? 900000 : 18000);
       });
       const request = fetch(prefix + "/api" + route, {method,headers,body:payload,cache:"no-store",
         signal:controller ? controller.signal : undefined});
@@ -735,8 +736,9 @@
     const heading = waiting ? '<h1>分享中</h1>' : joiningPage && !active ? button("返回","join-back",
       {type:"quiet",glyph:"back",iconOnly:true,disabled:Boolean(joinAddressSending || current.discovery?.connecting)})+'<h1>加入分享</h1>' : appTitle;
     const tools = active ? button("结束分享","end",{type:"quiet",glyph:"end"}) : joiningPage ? "" : button("设置","settings",{type:"quiet",glyph:"settings"});
+    const flow = receivedState && !terminal && !networkDown && (waiting || !active);
     return `<header class="chrome"><div class="chrome-inner"><div class="flow-heading">${heading}</div><div class="tools">${tools}</div></div></header>
-      <div class="body${receivedState && !terminal && !networkDown && (waiting || !active) ? " flow-body" : ""}">${panel}</div>`;
+      <div class="body${flow ? waiting ? " flow-body wait-body" : " flow-body" : ""}">${panel}</div>`;
   }
 
   function mobileView() {
@@ -937,6 +939,7 @@
       if (!settingsPage.hidden) {syncSettingsNetwork();syncTrustManager();}
       if (!mobile) {
         updatePairingDialog();
+        showUpdateProgress(current.update);
       }
       if (mobile && terminal) document.getElementById("session-message-title")?.focus();
     }
@@ -1058,6 +1061,40 @@
     } catch (error) {
       if (manual && dialog.open) dialogView("检查更新", `<p>${safe(error.message)}</p>`, button("关闭","close"));
     } finally { checkingUpdate = false; }
+  }
+
+  function updateResult(title, message) {
+    watchedUpdate = undefined;
+    const url = availableUpdate?.url;
+    dialogView(title, `<p>${safe(message)}</p>${url ? `<input id="copy-address" aria-label="安装包下载地址" value="${safe(url)}" readonly>` : ""}`,
+      button("关闭","close") + (url ? button("复制下载地址","copy",{type:"primary",glyph:"copy"}) : ""));
+  }
+
+  function showUpdateProgress(update) {
+    if (!update || update.id !== watchedUpdate || !dialog.open) return;
+    const status = dialog.querySelector("#update-stage");
+    if (!status) return;
+    if (update.phase === "failed") return updateResult("更新未完成",update.error);
+    if (update.phase === "cancelled") return updateResult("已取消更新","可以重新检查更新，或手动下载安装包。");
+    const labels = {
+      checking:"正在检查安装包…",
+      downloading:update.attempt > 1 ? "正在通过备用入口下载…" : "正在下载安装包…",
+      verifying:"正在校验安装包…",
+      installing:"正在启动安装程序，应用即将重启…",
+      cancelling:"正在取消下载…",
+    };
+    const label = labels[update.phase];
+    if (status.textContent !== label) status.textContent = label;
+    const progress = dialog.querySelector("#update-progress");
+    const detail = dialog.querySelector("#update-download-size");
+    const downloading = update.phase === "downloading";
+    progress.hidden = detail.hidden = !downloading;
+    if (downloading) {
+      progress.max = update.size;
+      progress.value = update.received;
+      detail.textContent = `${sizeText(update.received)} / ${sizeText(update.size)}`;
+    }
+    dialog.querySelector('[data-action="cancel-update"]').disabled = update.phase === "installing" || update.phase === "cancelling";
   }
   async function desktopCommand(route, data = {}) {
     const response = await fetch("/api"+route,{method:"POST",
@@ -1229,9 +1266,17 @@
         return checkUpdate(true);
       case "install-update":
         if (!availableUpdate) return;
-        dialogView("正在更新", `<p>正在下载并校验安装包，完成后将自动重启应用。</p>`, "");
-        try { await api("/update/install","POST",{version:availableUpdate.latest}); }
-        catch (error) { dialogView("更新未完成",`<p>${safe(error.message)}</p>`,button("关闭","close")); }
+        dialogView("正在更新", '<p id="update-stage" role="status">正在检查安装包…</p><progress id="update-progress" aria-label="安装包下载进度" hidden></progress><p id="update-download-size" hidden></p>',
+          button("取消更新","cancel-update",{disabled:true}));
+        try {
+          const {update} = await api("/update/install","POST",{version:availableUpdate.latest});
+          watchedUpdate = update.id;
+          showUpdateProgress(update);
+        } catch (error) { updateResult("更新未完成",error.message); }
+        return;
+      case "cancel-update":
+        if (watchedUpdate === undefined) return;
+        showUpdateProgress((await api("/update/cancel","POST",{id:watchedUpdate})).update);
         return;
       case "refresh":
         return poll();
@@ -1244,10 +1289,14 @@
       case "join-options":
         joinOptionsOpen = !joinOptionsOpen;
         if (!joinOptionsOpen) discoveryGuideOpen = false;
-        return render();
+        render();
+        if (joinOptionsOpen) host.querySelector("#wait-options")?.scrollIntoView({block:"nearest"});
+        return;
       case "discovery-guide":
         discoveryGuideOpen = !discoveryGuideOpen;
-        return render();
+        render();
+        if (discoveryGuideOpen) host.querySelector("#wait-discovery-guide")?.scrollIntoView({block:"nearest"});
+        return;
       case "copy-share-address":
         if (!current.qrAvailable) return;
         try { await navigator.clipboard.writeText(current.url); }
@@ -1371,8 +1420,10 @@
     } catch (error) {
       showNotice(error.message);
     } finally {
-      control.disabled = control.dataset.action === "pairing-confirm" ? Boolean(current.discovery?.pairing?.confirmed) :
-        control.dataset.action === "message-send" && (messageSending || !messageDraft.trim() || !current.active || networkDown || terminal);
+      if (control.dataset.action !== "cancel-update") {
+        control.disabled = control.dataset.action === "pairing-confirm" ? Boolean(current.discovery?.pairing?.confirmed) :
+          control.dataset.action === "message-send" && (messageSending || !messageDraft.trim() || !current.active || networkDown || terminal);
+      }
     }
   });
   host.addEventListener("change", event => {
@@ -1385,6 +1436,11 @@
     if(event.target.id==="trust-search"){trustQuery=event.target.value;syncTrustManager();}
   });
   dialog.addEventListener("cancel",event=>{
+    const cancelUpdate = dialog.querySelector('[data-action="cancel-update"]');
+    if (cancelUpdate) {
+      event.preventDefault();
+      if (!cancelUpdate.disabled) cancelUpdate.click();
+    }
     if(pairingDialog){event.preventDefault();void handle("pairing-cancel","").catch(error=>showNotice(error.message));}
   });
   host.addEventListener("input", event => {

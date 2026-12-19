@@ -524,7 +524,7 @@ function stillActive(active) {
   if (active !== session || active.closing) throw new RequestError(410, "分享已结束");
 }
 
-async function beginShare(address, secure = false) {
+async function beginShare(address, secure = false, showQr = false) {
   if (updating) throw new RequestError(409, "正在安装更新，请稍候");
   if (session || changingSession || joinedShare || joining || discovery?.pair) throw new RequestError(409, "请先结束当前分享或连接");
   const adapter = interfaces().find(item => item.address === address);
@@ -546,6 +546,10 @@ async function beginShare(address, secure = false) {
     await bind(active.server, 0, bindAddress);
     active.host = `${bindAddress}:${active.server.address().port}`;
     active.url = `http://${active.host}/s/${active.key}`;
+    if (showQr) {
+      try { await enableQr(active); }
+      catch (error) { console.error("连接码分享暂不可用", error.message); }
+    }
     session = active;
   } catch (error) {
     if (temp) await fsp.rm(temp, {recursive: true, force: true});
@@ -561,7 +565,8 @@ async function enableQr(active) {
   const qrServer = listener((req,res) => lanRequest(active,req,res));
   try {
     await bind(qrServer,0,active.adapter.address);
-    stillActive(active);
+    if (active.closing) throw new RequestError(410,"分享已结束");
+    if (active.qrServer) { qrServer.close(); return; }
     active.publicHost = `${active.adapter.address}:${qrServer.address().port}`;
     active.publicUrl = `http://${active.publicHost}/s/${active.key}`;
     active.qrServer = qrServer;
@@ -1061,10 +1066,15 @@ async function api(active, admin, route, req, res) {
   const receiveGuestFile = admin && method === "POST" && /^\/join\/receive\/([a-f0-9]{32})$/.exec(route);
   if (receiveGuestFile) return json(res,200,await receiveJoinedFile(receiveGuestFile[1],await readJson(req),res));
   if (admin && route === "/start" && method === "POST") {
-    await beginShare((await readJson(req))?.address,true);
-    await selectDiscoveryAdapter(session.adapter);
-    discovery?.tick();
-    return json(res, 200, state(session, true));
+    const options = await readJson(req);
+    const showQr = options?.qr === true;
+    await beginShare(options?.address,true,showQr);
+    const started = session;
+    await selectDiscoveryAdapter(started.adapter);
+    stillActive(started);
+    if (showQr && discovery?.snapshot().ready) discovery.makeDiscoverable(true);
+    else discovery?.tick();
+    return json(res, 200, state(started, true));
   }
   if (admin && route === "/qr-enable" && method === "POST") {
     await enableQr(session);

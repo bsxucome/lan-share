@@ -83,6 +83,8 @@
   let sessionEnded = false;
   let polling = false;
   let qrOpen = null;
+  let joinOptionsOpen = false;
+  let discoveryGuideOpen = false;
   let devicesOpen = false;
   let choosingNative = false;
   let uploadsRunning = 0;
@@ -435,7 +437,7 @@
     const unavailable = !current.addresses.length || !discovery?.ready && Boolean(discovery?.error);
     const searching = joinSearching && !unavailable;
     const title = searching ? "正在查找附近的分享…" : unavailable ? "无法自动查找分享" : "还没找到分享";
-    const help = unavailable ? "可以输入对方的连接地址。" : '请在另一台设备点「开启分享」。<br>首次连接时，再点「让新设备找到我」。';
+    const help = unavailable ? "可以输入对方的连接地址。" : '请在另一台设备点「开启分享」，或输入对方的连接地址。';
     const content = devices.length ? `<div class="join-list" aria-label="找到的分享">${devices.map(device => `
       <button type="button" class="join-row" data-action="discovery-connect" data-value="${safe(device.id)}"${busy ? " disabled" : ""}>
       ${tile(device.kind === "computer" ? "monitor" : "phone")}<span class="discovery-device"><strong>${safe(device.name)}</strong><span>${safe(device.ip)}</span></span>
@@ -655,6 +657,33 @@
     host.querySelector('[data-action="settings"]')?.focus({preventScroll:true});
   }
 
+  function waitingShare() {
+    const {discovery, nickname, qrAvailable, url} = current;
+    const discoverable = discovery?.mode === "public";
+    const guide = !discovery?.ready ? "附近设备发现暂不可用，可以扫码或复制地址加入。"
+      : discoverable ? `在另一台设备打开「加入分享」，选择「${safe(nickname || "我的电脑")}」。`
+      : "新设备发现已关闭，可以继续发现或扫码加入。";
+    return `<section class="flow-card wait-flow" aria-labelledby="scan-heading">
+      <h2 id="scan-heading">扫码加入分享</h2><p>两台设备需连接同一局域网</p>
+      ${qrAvailable ? qr(url) : button("启用二维码","qr",{glyph:"code"})}
+      <button type="button" class="quiet wait-options-toggle" data-action="join-options" data-value=""
+        aria-expanded="${joinOptionsOpen}" aria-controls="wait-options">其他加入方式${icon("down")}</button>
+      <div id="wait-options" class="wait-options"${joinOptionsOpen ? "" : " hidden"}>
+        <div class="wait-methods">
+          <button type="button" class="wait-method" data-action="discovery-guide" data-value=""
+            aria-expanded="${discoveryGuideOpen}" aria-controls="wait-discovery-guide">
+            ${icon("devices")}<span><strong>从设备列表加入</strong><small>从附近设备中选择</small></span>${icon(discoveryGuideOpen ? "down" : "chevron")}</button>
+          <button type="button" class="wait-method" data-action="copy-share-address" data-value=""${qrAvailable ? "" : " disabled"}>
+            ${icon("copy")}<span><strong>复制地址</strong><small>在另一台设备粘贴</small></span></button>
+        </div>
+        <div id="wait-discovery-guide" class="wait-discovery-guide"${discoveryGuideOpen ? "" : " hidden"}>
+          <p role="status">${guide}</p>
+          ${discoverable ? "<small>首次连接时，双方确认配对码。</small>" : discovery?.ready ? button("继续发现","discovery-start",{type:"quiet"}) : ""}
+        </div>
+      </div>
+    </section>`;
+  }
+
   function desktopView() {
     const {active, linked, url, addresses, files} = current;
     let panel;
@@ -668,12 +697,7 @@
         <p class="home-network-state">${addresses.length ? '<span class="flow-status">'+safe(sortedNetworks().find(entry => entry.address === current.discovery?.address)?.name || sortedNetworks()[0].name)+' 已连接</span>' : "未连接局域网"}</p>
       </section>`;
     } else if (waiting) {
-      const discoverable = current.discovery?.mode === "public";
-      panel = `<section class="flow-card wait-flow">${tile("monitor")}<h2>等待设备加入</h2><p>在另一台设备打开「加入分享」。</p>
-        ${current.qrAvailable && qrOpen ? '<div class="flow-qr">'+qr(url)+button("复制连接地址","address",{type:"quiet",glyph:"copy"})+'</div>' : ""}
-        ${button(qrOpen && current.qrAvailable ? "收起连接码" : "显示连接码","qr",{glyph:"code"})}
-        ${current.discovery?.ready ? button(discoverable ? "新设备可发现 · "+discoveryTime(current.discovery.until)+" · 关闭" : "让新设备找到我",
-          discoverable ? "discovery-stop" : "discovery-prompt",{type:"quiet flow-discover"}) : ""}</section>`;
+      panel = waitingShare();
     } else {
       const expanded = Boolean(current.qrAvailable && qrOpen);
       const devices = current.devices || [];
@@ -797,7 +821,7 @@
     const next = JSON.stringify([receivedState, terminal, sessionEnded, networkDown, current.active, current.linked, current.url, current.peer, current.devices, devicesOpen,
       current.addresses, current.canUpdate, availableUpdate?.latest, qrOpen, tab, choosingNative, [...downloadClicks.keys()], [...nativeSentFiles], [...desktopReceived],
       current.messageCount, messageList.map(message => message.id), unreadMessages, messageSending, messageNickname,
-      current.discovery, current.qrAvailable, joiningPage, joinSearching, joinAddressOpen, joinAddressError, joinAddressSending,
+      current.discovery, current.nickname, current.qrAvailable, joinOptionsOpen, discoveryGuideOpen, joiningPage, joinSearching, joinAddressOpen, joinAddressError, joinAddressSending,
       current.files.map(({offset, ...file}) => file), [...jobByKey.values()].map(job => job.id)]);
     if (next !== signature) {
       const focused = host.contains(document.activeElement) ? document.activeElement : null;
@@ -876,6 +900,7 @@
       const next = await api(route);
       if (!mobile && next.guestPath) { location.replace(next.guestPath); return; }
       if (current.linked !== next.linked && next.linked || current.shareId !== next.shareId) qrOpen = null;
+      if (current.shareId !== next.shareId) joinOptionsOpen = discoveryGuideOpen = false;
       current = next;
       if (!mobile && !settingsSaving && typeof next.nickname === "string") messageNickname = next.nickname;
       receivedState = true;
@@ -1211,10 +1236,23 @@
       case "refresh":
         return poll();
       case "start":
-        current = await api("/start","POST",{address:current.discovery?.address || sortedNetworks()[0]?.address});
+        current = await api("/start","POST",{address:current.discovery?.address || sortedNetworks()[0]?.address,qr:true});
         syncMessageSession(current);
         qrOpen = null;
+        joinOptionsOpen = discoveryGuideOpen = false;
         return render();
+      case "join-options":
+        joinOptionsOpen = !joinOptionsOpen;
+        if (!joinOptionsOpen) discoveryGuideOpen = false;
+        return render();
+      case "discovery-guide":
+        discoveryGuideOpen = !discoveryGuideOpen;
+        return render();
+      case "copy-share-address":
+        if (!current.qrAvailable) return;
+        try { await navigator.clipboard.writeText(current.url); }
+        catch { return handle("address"); }
+        return showNotice("地址已复制");
       case "qr":
         if(current.qrAvailable===false)return dialogView("连接码分享","<p>开启后，持有连接码的浏览器设备可加入当前分享。浏览器连接采用原有 HTTP 传输。</p>",button("取消","close")+button("显示连接码","qr-enable",{type:"primary"}));
         qrOpen = !qrOpen;

@@ -205,7 +205,11 @@ public final class MainActivity extends Activity {
                         catch(Exception error) { connect.cancel(false);relay.close();throw error; }
                     }
                 });
-                if (isFinishing() || isDestroyed()) service.close(); else discovery = service;
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) { service.close(); return; }
+                    discovery = service;
+                    resumeDiscovery();
+                });
             } catch (Exception error) { Log.w("LanShare","设备发现初始化失败",error); }
         });
         discoveryHandler.post(discoveryTick);
@@ -492,10 +496,6 @@ public final class MainActivity extends Activity {
         field.addTextChangedListener(new TextWatcher(){public void beforeTextChanged(CharSequence s,int start,int count,int after){}public void onTextChanged(CharSequence s,int start,int before,int count){changed.run();}public void afterTextChanged(Editable s){}});
         return field;
     }
-    private String timeLeft(long until){
-        long seconds=Math.max(0,(until-System.currentTimeMillis()+999)/1000);
-        return String.format(Locale.ROOT,"%02d:%02d",seconds/60,seconds%60);
-    }
     private void updateText(TextView view,String value){if(!value.contentEquals(view.getText()))view.setText(value);}
     private void updateDiscovery(){
         updateHomeNetwork();
@@ -589,7 +589,7 @@ public final class MainActivity extends Activity {
         copy.addView(text(heading, 18, true));
         if (!searching) {
             String description = unavailable ? "可以扫描连接码或输入对方的连接地址。"
-                    : "请在另一台设备点「开启分享」。\n首次连接时，再点「让新设备找到我」。";
+                    : "请在另一台设备点「开启分享」，或扫描对方的二维码。";
             TextView help = text(description, 13, false);
             help.setTextColor(HOME_MUTED);
             help.setLineSpacing(dp(2), 1);
@@ -732,7 +732,11 @@ public final class MainActivity extends Activity {
             PhoneShareServer session = null;
             try {
                 HostAddress endpoint = hostAddress();
-                if (endpoint != null) session = new PhoneShareServer(this, endpoint.address, endpoint.prefixLength, endpoint.wifi,true);
+                if (endpoint != null) {
+                    session = new PhoneShareServer(this, endpoint.address, endpoint.prefixLength, endpoint.wifi,true);
+                    try { session.enableQr(); }
+                    catch (IOException error) { android.util.Log.w("LanShare", "Cannot open QR listener", error); }
+                }
             } catch (IOException | RuntimeException ignored) {}
             PhoneShareServer created = session;
             runOnUiThread(() -> {
@@ -744,7 +748,7 @@ public final class MainActivity extends Activity {
                 if (created == null) { toast("请先连接 Wi-Fi 或开启手机热点"); return; }
                 hosted = created;
                 nativeHostActive = true;
-                if(discovery!=null)discovery.refresh();
+                resumeDiscovery();
                 showPhoneHost();
             });
         });
@@ -796,17 +800,15 @@ public final class MainActivity extends Activity {
         closeWeb();
         applyBars(PhoneHostView.SURFACE, true);
         hostView = new PhoneHostView(this, hosted, this::showHome, this::endPhoneHost,
-                this::pickHostFiles, this::showDownloads, this::discoveryLabel, this::showVisibility, entry -> {
+                this::pickHostFiles, this::showDownloads, () -> discovery == null ? null : discovery.snapshot(),
+                this::showVisibility, this::resumeDiscovery, entry -> {
                     if (entry.file != null) worker.execute(() -> openLocalFile(null, entry.file, PhoneShareStorage.mime(entry.name)));
                 });
         setContentView(hostView);
     }
 
-    private String discoveryLabel() {
-        if(discovery==null)return null;
-        JSONObject state=discovery.snapshot();
-        if(!state.optBoolean("ready"))return null;
-        return "public".equals(state.optString("mode"))?"新设备可发现 · "+timeLeft(state.optLong("until"))+" · 关闭":"让新设备找到我";
+    private void resumeDiscovery() {
+        if (discovery != null && nativeHostActive) discovery.makeDiscoverable(true);
     }
 
     private void showVisibility() {

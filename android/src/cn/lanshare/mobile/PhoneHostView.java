@@ -6,11 +6,13 @@ import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.StateListDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.RotateDrawable;
 import android.os.Handler;
 import android.text.Editable;
 import android.text.InputFilter;
@@ -25,6 +27,7 @@ import android.text.style.StyleSpan;
 import android.text.format.Formatter;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewTreeObserver;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -40,6 +43,9 @@ import com.google.zxing.WriterException;
 import com.google.zxing.common.BitMatrix;
 import com.google.zxing.qrcode.QRCodeWriter;
 import java.util.List;
+import java.util.Locale;
+import java.util.function.Supplier;
+import org.json.JSONObject;
 
 final class PhoneHostView extends LinearLayout {
     static final int SURFACE = 0xfff5f7f9;
@@ -52,8 +58,9 @@ final class PhoneHostView extends LinearLayout {
     private final Runnable end;
     private final Runnable pick;
     private final Runnable downloads;
-    private final java.util.function.Supplier<String> visibility;
+    private final Supplier<JSONObject> discovery;
     private final Runnable changeVisibility;
+    private final Runnable resumeDiscovery;
     interface EntryAction { void open(PhoneShareServer.Entry entry); }
     private final EntryAction open;
     private final Handler updates = new Handler(android.os.Looper.getMainLooper());
@@ -71,7 +78,10 @@ final class PhoneHostView extends LinearLayout {
     private int largestHeight;
     private Button transfers;
     private Button codeStatus;
-    private Button discoveryAction;
+    private LinearLayout waitingGuide;
+    private TextView guideText;
+    private TextView guidePairing;
+    private Button continueDiscovery;
     private int displayedPeerCount = -1;
     private PhoneSheet qrDeviceSheet;
     private ScrollView qrDeviceScroll;
@@ -81,15 +91,16 @@ final class PhoneHostView extends LinearLayout {
     private String rendered = "";
 
     PhoneHostView(Context context, PhoneShareServer share, Runnable leave, Runnable end, Runnable pick,
-            Runnable downloads, java.util.function.Supplier<String> visibility, Runnable changeVisibility, EntryAction open) {
+            Runnable downloads, Supplier<JSONObject> discovery, Runnable changeVisibility, Runnable resumeDiscovery, EntryAction open) {
         super(context);
         this.share = share;
         this.leave = leave;
         this.end = end;
         this.pick = pick;
         this.downloads = downloads;
-        this.visibility = visibility;
+        this.discovery = discovery;
         this.changeVisibility = changeVisibility;
+        this.resumeDiscovery = resumeDiscovery;
         this.open = open;
         setOrientation(VERTICAL);
         setBackgroundColor(SURFACE);
@@ -136,9 +147,7 @@ final class PhoneHostView extends LinearLayout {
             if (waiting || code) showTransfers();
         }
         if (waiting) {
-            String title = visibility.get();
-            discoveryAction.setVisibility(title == null ? GONE : VISIBLE);
-            if (title != null && !title.contentEquals(discoveryAction.getText())) discoveryAction.setText(title);
+            if (waitingGuide.isShown()) updateWaitingGuide();
         } else if (code) {
             List<PhoneShareServer.Peer> peers = share.connectedPeers();
             updateCodeStatus(peers.size());
@@ -221,40 +230,176 @@ final class PhoneHostView extends LinearLayout {
         scroll.setFillViewport(true);
         LinearLayout center = new LinearLayout(getContext());
         center.setGravity(Gravity.CENTER);
-        center.setPadding(dp(19),dp(16),dp(19),dp(40));
+        center.setPadding(dp(16),dp(16),dp(16),dp(24));
         LinearLayout card = new LinearLayout(getContext());
         card.setOrientation(VERTICAL);
         card.setGravity(Gravity.CENTER_HORIZONTAL);
-        card.setPadding(dp(20),dp(22),dp(20),dp(16));
+        card.setPadding(dp(16),dp(22),dp(16),dp(16));
         card.setBackground(block(Color.WHITE,20,true));
-        int width = Math.min(dp(410), getResources().getDisplayMetrics().widthPixels-dp(38));
-        ImageView mark = new ImageView(getContext());
-        mark.setImageResource(R.drawable.ic_peer_phone);
-        mark.setColorFilter(ACCENT);
-        mark.setPadding(dp(12),dp(12),dp(12),dp(12));
-        mark.setBackground(block(0xffe6edf1,13,false));
-        card.addView(mark,new LayoutParams(dp(52),dp(52)));
-        TextView heading = label("等待设备加入",23,true);
+        int width = Math.min(dp(410), getResources().getDisplayMetrics().widthPixels-dp(32));
+        TextView heading = label("扫码加入分享",23,true);
         heading.setGravity(Gravity.CENTER);
         if (android.os.Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
-        addSpaced(card,heading,12,-2);
-        TextView help = label("在另一台设备打开「加入分享」。",14,false);
+        addSpaced(card,heading,0,-2);
+        TextView help = label("两台设备需连接同一局域网",14,false);
         help.setGravity(Gravity.CENTER);
         help.setTextColor(MUTED);
         addSpaced(card,help,6,-2);
-        addSpaced(card,button("显示连接码",false,this::openCode),20,dp(48));
-        discoveryAction = button("让新设备找到我",false,() -> {
-            changeVisibility.run();
-            String title = visibility.get();
-            if (title != null) discoveryAction.setText(title);
-        });
-        discoveryAction.setTextSize(13);
-        discoveryAction.setTextColor(MUTED);
-        discoveryAction.setBackground(new RippleDrawable(ColorStateList.valueOf(0x18233d52),block(Color.WHITE,10,false),null));
-        addSpaced(card,discoveryAction,4,dp(44));
+        if (share.secureOnly()) {
+            addSpaced(card,button("启用二维码",false,() -> withQr(this::showWaiting)),12,dp(44));
+        } else {
+            int length = Math.min(dp(210),width-dp(32));
+            LayoutParams qrSpace = new LayoutParams(length,length);
+            qrSpace.topMargin = dp(12);
+            card.addView(qrImage(length),qrSpace);
+        }
+        addWaitingOptions(card);
         center.addView(card,new LayoutParams(width,-2));
         scroll.addView(center,new ScrollView.LayoutParams(-1,-2));
         addView(scroll,new LayoutParams(-1,0,1));
+    }
+
+    private void addWaitingOptions(LinearLayout card) {
+        LinearLayout options = new LinearLayout(getContext());
+        options.setOrientation(VERTICAL);
+        options.setVisibility(GONE);
+        LinearLayout methods = new LinearLayout(getContext());
+        methods.setOrientation(VERTICAL);
+        methods.setMeasureWithLargestChildEnabled(true);
+        LinearLayout nearby = waitingMethod("从设备列表加入","从附近设备中选择",R.drawable.ic_share_devices);
+        ImageView chevron = new ImageView(getContext());
+        chevron.setImageResource(R.drawable.ic_chevron_right);
+        chevron.setColorFilter(ACCENT);
+        nearby.addView(chevron,new LayoutParams(dp(17),dp(17)));
+        LinearLayout copy = waitingMethod("复制地址","在另一台设备粘贴",R.drawable.ic_copy_message);
+        copy.setOnClickListener(v -> copyAddress());
+        copy.setEnabled(!share.secureOnly());
+        if (!copy.isEnabled()) copy.setAlpha(0.5f);
+        methods.addView(nearby,new LayoutParams(-1,-2,1));
+        LayoutParams copySpace = new LayoutParams(-1,-2,1);
+        copySpace.topMargin = dp(8);
+        methods.addView(copy,copySpace);
+        options.addView(methods,new LayoutParams(-1,-2));
+
+        waitingGuide = new LinearLayout(getContext());
+        waitingGuide.setOrientation(VERTICAL);
+        waitingGuide.setPadding(dp(12),dp(9),dp(12),dp(9));
+        waitingGuide.setBackground(block(0xffeaf1f7,12,false));
+        waitingGuide.setVisibility(GONE);
+        guideText = label("",14,false);
+        waitingGuide.addView(guideText,new LayoutParams(-1,-2));
+        guidePairing = label("首次连接时，双方确认配对码。",12,false);
+        guidePairing.setTextColor(MUTED);
+        addSpaced(waitingGuide,guidePairing,3,-2);
+        continueDiscovery = button("继续发现",false,resumeDiscovery);
+        addSpaced(waitingGuide,continueDiscovery,5,-2);
+        addSpaced(options,waitingGuide,8,-2);
+        nearby.setOnClickListener(v -> {
+            boolean expanded = waitingGuide.getVisibility() != VISIBLE;
+            nearby.setSelected(expanded);
+            chevron.setRotation(expanded ? 90 : 0);
+            waitingGuide.setVisibility(expanded ? VISIBLE : GONE);
+            if (expanded) {
+                updateWaitingGuide();
+                revealWaitingGuide(waitingGuide);
+            }
+        });
+        Drawable down = getContext().getDrawable(R.drawable.ic_chevron_down).mutate();
+        down.setTint(MUTED);
+        RotateDrawable arrow = new RotateDrawable();
+        arrow.setDrawable(down);
+        arrow.setFromDegrees(0);
+        arrow.setToDegrees(180);
+        arrow.setBounds(0,0,dp(16),dp(16));
+        Button toggle = button("其他加入方式",false,() -> {
+            boolean expanded = options.getVisibility() != VISIBLE;
+            options.setVisibility(expanded ? VISIBLE : GONE);
+            arrow.setLevel(expanded ? 10000 : 0);
+            if (!expanded && nearby.isSelected()) nearby.performClick();
+        });
+        toggle.setTextColor(MUTED);
+        toggle.setBackground(new RippleDrawable(ColorStateList.valueOf(0x18233d52),block(Color.WHITE,10,false),null));
+        toggle.setCompoundDrawablePadding(dp(5));
+        toggle.setCompoundDrawables(null,null,arrow,null);
+        LayoutParams toggleSpace = new LayoutParams(-2,-2);
+        toggleSpace.topMargin = dp(6);
+        card.addView(toggle,toggleSpace);
+        addSpaced(card,options,6,-2);
+    }
+
+    private void revealWaitingGuide(View guide) {
+        ViewTreeObserver observer = guide.getViewTreeObserver();
+        observer.addOnGlobalLayoutListener(new ViewTreeObserver.OnGlobalLayoutListener() {
+            @Override public void onGlobalLayout() {
+                if (observer.isAlive()) observer.removeOnGlobalLayoutListener(this);
+                if (guide.isShown()) {
+                    guide.requestRectangleOnScreen(new Rect(0,0,guide.getWidth(),guide.getHeight()),true);
+                }
+            }
+        });
+    }
+
+    private LinearLayout waitingMethod(String title,String description,int icon) {
+        LinearLayout option = new LinearLayout(getContext());
+        option.setGravity(Gravity.CENTER_VERTICAL);
+        option.setMinimumHeight(dp(62));
+        option.setPadding(dp(12),dp(9),dp(12),dp(9));
+        option.setFocusable(true);
+        GradientDrawable selected = block(0xffeaf1f7,12,false);
+        selected.setStroke(dp(1),ACCENT);
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_selected},selected);
+        states.addState(new int[0],block(Color.WHITE,12,true));
+        option.setBackground(new RippleDrawable(ColorStateList.valueOf(0x18233d52),states,null));
+        ImageView mark = new ImageView(getContext());
+        mark.setImageResource(icon);
+        mark.setColorFilter(ACCENT);
+        LayoutParams markSpace = new LayoutParams(dp(22),dp(22));
+        markSpace.rightMargin = dp(10);
+        option.addView(mark,markSpace);
+        LinearLayout labels = new LinearLayout(getContext());
+        labels.setOrientation(VERTICAL);
+        labels.addView(label(title,14,true),new LayoutParams(-1,-2));
+        TextView hint = label(description,12,false);
+        hint.setTextColor(MUTED);
+        addSpaced(labels,hint,2,-2);
+        option.addView(labels,new LayoutParams(0,-2,1));
+        return option;
+    }
+
+    private void updateWaitingGuide() {
+        JSONObject state = discovery.get();
+        boolean ready = state != null && state.optBoolean("ready");
+        boolean discoverable = ready && "public".equals(state.optString("mode"));
+        String name = PhoneShareServer.nickname(getContext());
+        if (name.isEmpty()) name = android.os.Build.MODEL;
+        String text = discoverable ? "在另一台设备打开「加入分享」，选择「" + name + "」。"
+                : ready ? "新设备发现已关闭，可以继续发现或扫码加入。" : "附近设备发现暂不可用，可以扫码或复制地址加入。";
+        if (!text.contentEquals(guideText.getText())) guideText.setText(text);
+        guidePairing.setVisibility(discoverable ? VISIBLE : GONE);
+        continueDiscovery.setVisibility(ready && !discoverable ? VISIBLE : GONE);
+    }
+
+    private ImageView qrImage(int length) {
+        ImageView qr = new ImageView(getContext());
+        qr.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        qr.setContentDescription("分享连接码");
+        try {
+            BitMatrix matrix = new QRCodeWriter().encode(share.url(), BarcodeFormat.QR_CODE, length, length);
+            int width = matrix.getWidth(), height = matrix.getHeight();
+            int[] pixels = new int[width * height];
+            for (int y = 0; y < height; y++) {
+                for (int x = 0; x < width; x++) pixels[y * width + x] = matrix.get(x,y) ? INK : Color.WHITE;
+            }
+            qr.setImageBitmap(Bitmap.createBitmap(pixels,width,height,Bitmap.Config.ARGB_8888));
+        } catch (WriterException ignored) {}
+        return qr;
+    }
+
+    private void copyAddress() {
+        ClipboardManager clipboard = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+        clipboard.setPrimaryClip(ClipData.newPlainText("连接地址", share.url()));
+        if (android.os.Build.VERSION.SDK_INT < 33) Toast.makeText(getContext(), "连接地址已复制", Toast.LENGTH_SHORT).show();
     }
 
     private void addSpaced(LinearLayout parent,View child,int top,int height) {
@@ -264,8 +409,6 @@ final class PhoneHostView extends LinearLayout {
     }
 
     private void showCode() {
-        try { share.enableQr(); }
-        catch (java.io.IOException error) { Toast.makeText(getContext(),"暂时无法开启连接码分享",Toast.LENGTH_SHORT).show(); return; }
         waiting = false;
         code = true;
         messageScroll = null;
@@ -300,29 +443,13 @@ final class PhoneHostView extends LinearLayout {
         LinearLayout qrArea = new LinearLayout(getContext());
         qrArea.setGravity(Gravity.CENTER);
         qrArea.setPadding(dp(15), dp(16), dp(15), dp(13));
-        ImageView qr = new ImageView(getContext());
-        qr.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        qr.setContentDescription("分享连接码");
         int length = Math.min(dp(245), cardWidth - dp(30));
-        try {
-            BitMatrix matrix = new QRCodeWriter().encode(share.url(), BarcodeFormat.QR_CODE, length, length);
-            int width = matrix.getWidth(), height = matrix.getHeight();
-            int[] pixels = new int[width * height];
-            for (int y = 0; y < height; y++) {
-                for (int x = 0; x < width; x++) pixels[y * width + x] = matrix.get(x, y) ? INK : Color.WHITE;
-            }
-            qr.setImageBitmap(Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888));
-        } catch (WriterException ignored) {}
-        qrArea.addView(qr, new LayoutParams(length, length));
+        qrArea.addView(qrImage(length), new LayoutParams(length, length));
         card.addView(qrArea, new LayoutParams(-1, -2));
         View divider = new View(getContext());
         divider.setBackgroundColor(RULE);
         card.addView(divider, new LayoutParams(-1, dp(1)));
-        Button copy = button("复制连接地址", false, () -> {
-            ClipboardManager clipboard = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
-            clipboard.setPrimaryClip(ClipData.newPlainText("连接地址", share.url()));
-            if (android.os.Build.VERSION.SDK_INT < 33) Toast.makeText(getContext(), "连接地址已复制", Toast.LENGTH_SHORT).show();
-        });
+        Button copy = button("复制连接地址", false, this::copyAddress);
         copy.setTextColor(ACCENT);
         copy.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         copy.setBackground(new RippleDrawable(ColorStateList.valueOf(0x18233d52), null, block(Color.WHITE, 0, false)));
@@ -357,10 +484,17 @@ final class PhoneHostView extends LinearLayout {
     }
 
     void openCode() {
-        if (!share.secureOnly()) { showCode(); return; }
+        withQr(this::showCode);
+    }
+
+    private void withQr(Runnable show) {
+        if (!share.secureOnly()) { show.run(); return; }
         new android.app.AlertDialog.Builder(getContext()).setTitle("连接码分享")
                 .setMessage("开启后，持有连接码的浏览器设备可加入当前分享。浏览器使用 HTTP 传输。")
-                .setNegativeButton("取消",null).setPositiveButton("显示连接码",(dialog,which)->showCode()).show();
+                .setNegativeButton("取消",null).setPositiveButton("显示连接码",(dialog,which) -> {
+                    try { share.enableQr(); show.run(); }
+                    catch (IOException error) { Toast.makeText(getContext(),"暂时无法开启连接码分享",Toast.LENGTH_SHORT).show(); }
+                }).show();
     }
 
     private void updateCodeStatus(int count) {
@@ -548,7 +682,7 @@ final class PhoneHostView extends LinearLayout {
         Button nickname=button("我的昵称  ·  "+(currentName.isEmpty()?"自动分配":currentName),false,() -> {sheet.dialog.dismiss();editNickname();});
         nickname.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);sheet.body.addView(nickname,new LayoutParams(-1,dp(44)));
         LinearLayout actions=new LinearLayout(getContext());
-        String discover=visibility.get();
+        String discover=discoveryLabel();
         if(discover!=null){
             Button invite=button(discover,false,() -> {sheet.dialog.dismiss();changeVisibility.run();});
             sheet.body.addView(invite,new LayoutParams(-1,dp(44)));
@@ -558,6 +692,14 @@ final class PhoneHostView extends LinearLayout {
         LayoutParams qrSpace=new LayoutParams(0,dp(44),1);qrSpace.rightMargin=dp(8);actions.addView(qr,qrSpace);actions.addView(finish,new LayoutParams(0,dp(44),1));
         LayoutParams actionsSpace=new LayoutParams(-1,-2);actionsSpace.topMargin=dp(10);sheet.body.addView(actions,actionsSpace);
         sheet.show(null);
+    }
+
+    private String discoveryLabel() {
+        JSONObject state = discovery.get();
+        if (state == null || !state.optBoolean("ready")) return null;
+        if (!"public".equals(state.optString("mode"))) return "让新设备找到我";
+        long seconds = Math.max(0,(state.optLong("until")-System.currentTimeMillis()+999)/1000);
+        return String.format(Locale.ROOT,"新设备可发现 · %02d:%02d · 关闭",seconds/60,seconds%60);
     }
 
     private void editNickname() {

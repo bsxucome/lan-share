@@ -163,7 +163,8 @@ public final class MainActivity extends Activity {
     };
     private Button manageTrusted, manageBlocked;
     private LinearLayout joinRoot, joinRows, managerRows, managerRoot;
-    private TextView joinStatus, joinError;
+    private Button joinScan, joinAddressButton;
+    private long joinSearchUntil;
     private EditText managerSearch;
     private String listSignature="", managerSignature="", managerTab="trusted", shownPair="";
     private PhoneSheet verifySheet;
@@ -416,55 +417,57 @@ public final class MainActivity extends Activity {
     }
 
     private void showJoin() {
-        if(hosted!=null||startingHost)return;
-        scanning=false;
+        if (hosted != null || startingHost) return;
+        scanning = false;
         closeCamera();
         closeWeb();
-        applyBars(PhoneHostView.SURFACE,true);
-        LinearLayout root=column();
-        root.setBackgroundColor(PhoneHostView.SURFACE);
-        LinearLayout header=horizontal();
-        header.setPadding(dp(18),dp(8),dp(18),dp(8));
-        Button back=homeControl("",R.drawable.ic_back_share,false,view->showHome());
+        applyBars(Color.WHITE, true);
+
+        LinearLayout root = column();
+        root.setBackgroundColor(0xfff2f5f8);
+        LinearLayout header = horizontal();
+        header.setBackgroundColor(Color.WHITE);
+        header.setPadding(dp(11), dp(5), dp(16), dp(5));
+        Button back = homeControl("", R.drawable.ic_back_share, false, view -> showHome());
+        back.setBackground(homeRipple(Color.TRANSPARENT, 10));
         back.setContentDescription("返回");
-        header.addView(back,new LinearLayout.LayoutParams(dp(44),dp(44)));
-        TextView title=text("加入分享",19,true);
-        title.setPadding(dp(12),0,0,0);
+        header.addView(back, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        TextView title = text("加入分享", 19, true);
+        title.setPadding(dp(8), 0, 0, 0);
+        if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         header.addView(title);
-        root.addView(header,new LinearLayout.LayoutParams(-1,-2));
+        root.addView(header, new LinearLayout.LayoutParams(-1, -2));
         addHomeDivider(root);
 
-        ScrollView scroll=new ScrollView(this);
-        LinearLayout body=column();
-        body.setBackgroundColor(PhoneHostView.SURFACE);
-        body.setPadding(dp(18),dp(19),dp(18),dp(20));
-        LinearLayout card=column();
-        card.setBackground(homeOutline(HOME_LINE,18));
-        card.setPadding(dp(14),dp(13),dp(14),dp(14));
-        LinearLayout listHeader=horizontal();
-        listHeader.addView(text("可加入的分享",17,true),new LinearLayout.LayoutParams(0,-2,1));
-        joinStatus=text("",12,false);
-        joinStatus.setTextColor(0xff2b735d);
-        listHeader.addView(joinStatus,new LinearLayout.LayoutParams(-2,-2));
-        card.addView(listHeader);
-        joinRows=column();
-        joinRows.setBackgroundColor(Color.TRANSPARENT);
-        appendSpace(card,joinRows,8,-2);
-        joinError=text("",12,false);
-        joinError.setTextColor(HOME_MUTED);
-        appendSpace(card,joinError,3,-2);
-        addHomeDivider(card);
-        LinearLayout actions=horizontal();
-        LinearLayout.LayoutParams scanSpace=new LinearLayout.LayoutParams(0,dp(48),1);
-        scanSpace.rightMargin=dp(8);
-        actions.addView(homeControl("扫一扫",R.drawable.ic_scan_connection,false,view->requestScan()),scanSpace);
-        actions.addView(homeControl("输入连接地址",0,false,view->showAddressSheet()),new LinearLayout.LayoutParams(0,dp(48),1));
-        appendSpace(card,actions,13,-2);
-        body.addView(card,new LinearLayout.LayoutParams(-1,-2));
-        scroll.addView(body,new ScrollView.LayoutParams(-1,-2));
-        root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
-        listSignature="";
-        joinRoot=root;
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout body = column();
+        body.setBackgroundColor(Color.TRANSPARENT);
+        body.setPadding(dp(14), dp(19), dp(14), dp(16));
+        joinRows = column();
+        joinRows.setBackground(background(Color.WHITE, 16));
+        joinRows.setElevation(dp(2));
+        joinRows.setPadding(dp(15), dp(15), dp(15), dp(15));
+        joinRows.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        body.addView(joinRows, new LinearLayout.LayoutParams(-1, -2));
+        scroll.addView(body, new ScrollView.LayoutParams(-1, -2));
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        addHomeDivider(root);
+        LinearLayout actions = horizontal();
+        actions.setBackgroundColor(Color.WHITE);
+        actions.setPadding(dp(14), dp(12), dp(14), dp(7));
+        LinearLayout.LayoutParams scanSpace = new LinearLayout.LayoutParams(0, dp(48), 1);
+        scanSpace.rightMargin = dp(8);
+        joinScan = homeControl("扫一扫", R.drawable.ic_scan_connection, false, view -> requestScan());
+        joinScan.setBackground(homeRipple(0xffedf2f6, 10));
+        joinAddressButton = homeControl("输入连接地址", R.drawable.ic_connection_link, false, view -> showAddressSheet());
+        actions.addView(joinScan, scanSpace);
+        actions.addView(joinAddressButton, new LinearLayout.LayoutParams(0, dp(48), 1));
+        root.addView(actions, new LinearLayout.LayoutParams(-1, -2));
+
+        listSignature = "";
+        joinSearchUntil = SystemClock.uptimeMillis() + 3800;
+        joinRoot = root;
         setContentView(root);
         updateDiscovery();
     }
@@ -521,59 +524,79 @@ public final class MainActivity extends Activity {
             verifyRemember.setEnabled(!confirmed);updateText(verifyStatus,confirmed?"已确认，等待对方确认":"");
         }
     }
-    private void updateJoinRows(JSONObject state){
-        boolean ready=state!=null&&state.optBoolean("ready");
-        String error=state==null?"":state.optString("error");
-        updateText(joinStatus,ready?"正在查找":"");
-        updateText(joinError,error);
-        joinError.setVisibility(error.isEmpty()?View.GONE:View.VISIBLE);
-        String connecting=state==null?"":state.optString("connecting");
-        JSONArray hosts=new JSONArray();
-        if(state!=null) for(String key:new String[]{"trusted","others"}){
-            JSONArray devices=state.optJSONArray(key);
-            for(int i=0;i<devices.length();i++){
-                JSONObject device=devices.optJSONObject(i);
-                if(device!=null&&device.optBoolean("online"))hosts.put(device);
+    private void updateJoinRows(JSONObject state) {
+        String error = state == null ? "" : state.optString("error");
+        String connecting = state == null ? "" : state.optString("connecting");
+        boolean unavailable = state != null && !state.optBoolean("ready") && !error.isEmpty();
+        boolean searching = !unavailable && SystemClock.uptimeMillis() < joinSearchUntil;
+        JSONArray hosts = new JSONArray();
+        if (state != null) for (String key : new String[]{"trusted", "others"}) {
+            JSONArray devices = state.optJSONArray(key);
+            for (int index = 0; index < devices.length(); index++) {
+                JSONObject device = devices.optJSONObject(index);
+                if (device != null && device.optBoolean("online")) hosts.put(device);
             }
         }
-        String signature=hosts.toString()+connecting;
-        if(signature.equals(listSignature))return;
-        listSignature=signature;
+        String signature = hosts.toString() + connecting + error + (hosts.length() == 0 && searching);
+        if (signature.equals(listSignature)) return;
+        listSignature = signature;
+        joinScan.setEnabled(connecting.isEmpty());
+        joinAddressButton.setEnabled(connecting.isEmpty());
         joinRows.removeAllViews();
-        for(int i=0;i<hosts.length();i++){
-            JSONObject host=hosts.optJSONObject(i);
-            if(i>0)addHomeDivider(joinRows);
-            LinearLayout row=deviceRow(host,host.optString("ip"));
-            String id=host.optString("id");
-            row.setBackground(homeRipple(Color.WHITE,10));
-            if(connecting.isEmpty()){
-                row.setOnClickListener(view->{discovery.request(id);updateDiscovery();});
+        if (hosts.length() == 0) {
+            showJoinHint(searching, unavailable);
+        } else for (int index = 0; index < hosts.length(); index++) {
+            JSONObject device = hosts.optJSONObject(index);
+            if (index > 0) addHomeDivider(joinRows);
+            String id = device.optString("id");
+            String action = id.equals(connecting) ? "连接中…" : "加入";
+            LinearLayout row = deviceRow(device, device.optString("ip"));
+            row.setBackground(homeRipple(Color.WHITE, 10));
+            if (connecting.isEmpty()) {
+                row.setOnClickListener(view -> { discovery.request(id); updateDiscovery(); });
                 row.setFocusable(true);
-                row.setContentDescription(host.optString("name")+"，"+host.optString("ip")+"，加入分享");
             }
-            if(id.equals(connecting)){
-                TextView progress=text("连接中…",12,false);
-                progress.setTextColor(HOME_MUTED);
-                row.addView(progress);
-            }else{
-                ImageView arrow=new ImageView(this);
-                arrow.setImageResource(R.drawable.ic_chevron_right);
-                row.addView(arrow,new LinearLayout.LayoutParams(dp(18),dp(18)));
-            }
-            joinRows.addView(row,new LinearLayout.LayoutParams(-1,-2));
+            row.setContentDescription(device.optString("name") + "，" + device.optString("ip") + "，" + action);
+            TextView join = text(action, 13, true);
+            join.setTextColor(PhoneHostView.ACCENT);
+            join.setGravity(Gravity.CENTER);
+            join.setPadding(dp(10), 0, dp(10), 0);
+            join.setBackground(background(0xffeaf0f5, 8));
+            row.addView(join, new LinearLayout.LayoutParams(-2, dp(32)));
+            joinRows.addView(row, new LinearLayout.LayoutParams(-1, -2));
         }
-        if(hosts.length()==0){
-            LinearLayout empty=column();
-            empty.setBackgroundColor(Color.TRANSPARENT);
-            empty.setGravity(Gravity.CENTER);
-            empty.setPadding(0,dp(19),0,dp(21));
-            empty.addView(text("暂无可加入的分享",15,true));
-            TextView help=text("请在另一台设备开启分享。",12,false);
+        if (!unavailable && !error.isEmpty() && connecting.isEmpty()) {
+            TextView feedback = text(error, 12, false);
+            feedback.setTextColor(HOME_MUTED);
+            appendSpace(joinRows, feedback, 8, -2);
+        }
+    }
+
+    private void showJoinHint(boolean searching, boolean unavailable) {
+        LinearLayout row = horizontal();
+        row.setGravity(Gravity.TOP);
+        ImageView mark = new ImageView(this);
+        mark.setImageResource(R.drawable.ic_search_share);
+        mark.setColorFilter(PhoneHostView.ACCENT);
+        mark.setPadding(dp(8), dp(8), dp(8), dp(8));
+        mark.setBackground(background(0xffeaf0f5, 10));
+        LinearLayout.LayoutParams markSpace = new LinearLayout.LayoutParams(dp(37), dp(37));
+        markSpace.rightMargin = dp(11);
+        row.addView(mark, markSpace);
+        LinearLayout copy = column();
+        copy.setBackgroundColor(Color.TRANSPARENT);
+        String heading = searching ? "正在查找附近的分享…" : unavailable ? "无法自动查找分享" : "还没找到分享";
+        copy.addView(text(heading, 18, true));
+        if (!searching) {
+            String description = unavailable ? "可以扫描连接码或输入对方的连接地址。"
+                    : "请在另一台设备点「开启分享」。\n首次连接时，再点「让新设备找到我」。";
+            TextView help = text(description, 13, false);
             help.setTextColor(HOME_MUTED);
-            appendSpace(empty,help,4,-2);
-            help.setGravity(Gravity.CENTER);
-            joinRows.addView(empty,new LinearLayout.LayoutParams(-1,-2));
+            help.setLineSpacing(dp(2), 1);
+            appendSpace(copy, help, 5, -2);
         }
+        row.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
+        joinRows.addView(row, new LinearLayout.LayoutParams(-1, -2));
     }
 
     private LinearLayout deviceRow(JSONObject device,String details){

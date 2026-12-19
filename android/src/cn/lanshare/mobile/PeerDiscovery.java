@@ -49,6 +49,7 @@ final class PeerDiscovery implements AutoCloseable {
     private volatile DatagramSocket udp;
     private WifiManager.MulticastLock multicast;
     private volatile Pair pair;
+    private String requestedPeer = "";
     private volatile String mode = "trusted", error = "";
     private volatile long until;
     private volatile boolean foreground = true, stopped;
@@ -163,7 +164,7 @@ final class PeerDiscovery implements AutoCloseable {
         for(Device d:blocked.values())c.put(d.json(false));
         Pair p=pair;
         return object("mode",publicNow()?"public":mode,"visibility",mode,"until",until,"ready",server!=null&&udp!=null,"error",error,"trusted",a,"others",b,"blocked",c,
-                "connecting",p==null?"":p.peer.id,
+                "connecting",p==null?requestedPeer:p.peer.id,
                 "pairing",p==null||p.code==null||p.automatic?JSONObject.NULL:object("id",p.id,"peer",p.peer.name,"ip",p.peer.ip,"kind",p.peer.kind,"code",p.code,"until",p.until,"confirmed",p.confirmed,"trust",p.remember));
     }
     synchronized void makeDiscoverable(boolean value){
@@ -316,11 +317,13 @@ final class PeerDiscovery implements AutoCloseable {
         }catch(Exception e){closeSocket(raw);throw e;}
     }
     synchronized void request(String id){
-        if(pair!=null)return;
+        if(pair!=null||!requestedPeer.isEmpty())return;
         Device peer=seen.get(id);if(peer==null||blocked.containsKey(id)){error="设备已离线";return;}
         if(!host.available(peer.kind,true)){error="请先结束当前连接";return;}
         error="";
-        try{workers.execute(()->outgoing(peer));}catch(RejectedExecutionException e){error="连接繁忙，请稍后重试";}
+        requestedPeer=id;
+        try{workers.execute(()->outgoing(peer));}
+        catch(RejectedExecutionException e){requestedPeer="";error="连接繁忙，请稍后重试";}
     }
     private void outgoing(Device peer){
         Pair connecting=null;SSLSocket socket=null;
@@ -329,7 +332,7 @@ final class PeerDiscovery implements AutoCloseable {
             synchronized(this){if(pair!=null)throw new IOException("正在连接其他设备");connecting=new Pair(random(),peer,socket,true);pair=connecting;}
             pairing(connecting,null);
         }catch(Exception e){error="连接未完成，请重新连接";android.util.Log.d("LanShare","发现连接未完成: "+e.getClass().getSimpleName());}
-        finally{if(socket!=null){sockets.remove(socket);closeSocket(socket);}synchronized(this){if(pair==connecting)pair=null;}}
+        finally{if(socket!=null){sockets.remove(socket);closeSocket(socket);}synchronized(this){requestedPeer="";if(pair==connecting)pair=null;}}
     }
     private void incoming(SSLSocket socket){
         Pair connecting=null;

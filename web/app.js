@@ -32,6 +32,7 @@
     info:'<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9h.01"/>',
     lock:'<rect x="6" y="11" width="12" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4m-4 4v2"/>',
     search:'<circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/>',
+    link:'<path d="m10 14 4-4m-5 6-2 2a3.5 3.5 0 0 1-5-5l4-4a3.5 3.5 0 0 1 5 0m4-1 2-2a3.5 3.5 0 0 1 5 5l-4 4a3.5 3.5 0 0 1-5 0" transform="translate(1.14 1.14) scale(.9)"/>',
     wifi:'<path d="M3 8a15 15 0 0 1 18 0M6 12a10 10 0 0 1 12 0m-9 4a5 5 0 0 1 6 0m-3 4h.01"/>',
     send:'<path d="M4 12 20 4l-5 16-4-7-7-1zm7 1 9-9"/>',
     x:'<path d="m6 6 12 12M18 6 6 18"/>',
@@ -100,6 +101,12 @@
   let homeScroll = 0;
   let homeMessageScroll = 0;
   let joiningPage = false;
+  let joinSearching = false;
+  let joinSearchTimer;
+  let joinAddressOpen = false;
+  let joinAddress = "";
+  let joinAddressError = "";
+  let joinAddressSending = false;
   let trustManagement = false;
   let trustTab = "trusted";
   let trustQuery = "";
@@ -421,13 +428,28 @@
     return String(Math.floor(seconds/60)).padStart(2,"0")+":"+String(seconds%60).padStart(2,"0");
   }
   function matchesDevice(device,query) { return (device.name+" "+device.ip).toLowerCase().includes(query.trim().toLowerCase()); }
-  function joinList() {
+  function joinPanel() {
     const discovery = current.discovery;
     const devices = [...(discovery?.trusted || []).filter(device => device.online),...(discovery?.others || [])];
-    if (!devices.length) return '<div class="join-empty"><strong>暂无可加入的分享</strong><span>请在另一台设备开启分享。</span></div>';
-    return devices.map(device => `<button type="button" class="join-row" data-action="discovery-connect" data-value="${safe(device.id)}"${discovery.connecting ? " disabled" : ""}>
+    const busy = Boolean(discovery?.connecting || joinAddressSending);
+    const unavailable = !current.addresses.length || !discovery?.ready && Boolean(discovery?.error);
+    const searching = joinSearching && !unavailable;
+    const title = searching ? "正在查找附近的分享…" : unavailable ? "无法自动查找分享" : "还没找到分享";
+    const help = unavailable ? "可以输入对方的连接地址。" : '请在另一台设备点「开启分享」。<br>首次连接时，再点「让新设备找到我」。';
+    const content = devices.length ? `<div class="join-list" aria-label="找到的分享">${devices.map(device => `
+      <button type="button" class="join-row" data-action="discovery-connect" data-value="${safe(device.id)}"${busy ? " disabled" : ""}>
       ${tile(device.kind === "computer" ? "monitor" : "phone")}<span class="discovery-device"><strong>${safe(device.name)}</strong><span>${safe(device.ip)}</span></span>
-      ${discovery.connecting === device.id ? '<span>连接中…</span>' : icon("chevron")}</button>`).join("");
+      <span class="join-label">${discovery.connecting === device.id ? "连接中…" : "加入"}</span></button>`).join("")}</div>` :
+      `<div class="join-hint" role="status">${tile("search")}<div><h2>${title}</h2>${searching ? "" : `<p>${help}</p>`}</div></div>`;
+    const actions = joinAddressOpen ? `<form id="join-address-form" class="join-address-form"><div class="join-address-controls">
+      <input id="join-url" type="text" inputmode="url" aria-label="连接地址" placeholder="粘贴连接地址" autocomplete="off" spellcheck="false"
+        value="${safe(joinAddress)}" required${busy ? " disabled" : ""}>
+      <button type="submit" class="primary"${busy ? " disabled" : ""}>${joinAddressSending ? "连接中…" : "加入"}</button>
+      ${button("收起","join-address",{type:"quiet",glyph:"x",iconOnly:true,disabled:busy})}</div>
+      <p class="join-address-error" role="status"${joinAddressError ? "" : " hidden"}>${safe(joinAddressError)}</p></form>` :
+      button("输入连接地址","join-address",{type:"join-address-toggle",glyph:"link",disabled:busy});
+    const error = discovery?.ready && discovery.error && !busy && !joinAddressOpen ? `<p class="discovery-error" role="status">${safe(discovery.error)}</p>` : "";
+    return `<section class="flow-card join-card">${content}${error}<div class="join-actions">${actions}</div></section>`;
   }
   function networkPicker(networks) {
     const options = networks.map(entry => `<option value="${safe(entry.address)}" data-name="${safe(entry.name)}"${current.discovery?.address === entry.address ? " selected" : ""}>${safe(entry.name)} · ${safe(entry.address)}</option>`).join("");
@@ -638,11 +660,7 @@
     let panel;
     const waiting = active && !linked && !(current.devices || []).length && !files.length && !current.messageCount;
     if (!active && joiningPage) {
-      panel = `<section class="flow-card join-card"><div class="join-heading"><h2>可加入的分享</h2>
-        ${current.discovery?.ready ? '<span class="flow-status">正在查找</span>' : ""}</div>
-        <div class="join-list">${joinList()}</div>
-        ${current.discovery?.error ? '<p class="discovery-error" role="status">'+safe(current.discovery.error)+'</p>' : ""}
-        <div class="join-actions">${button("输入连接地址","join-address")}</div></section>`;
+      panel = joinPanel();
     } else if (!active) {
       panel = `<section class="flow-card home-flow" aria-labelledby="start-heading">
         ${tile("devices")}<h2 id="start-heading">局域网分享</h2>
@@ -690,7 +708,8 @@
     if (terminal) panel = '<p class="empty">请从 Windows 程序打开管理页。</p>';
     else if (networkDown) panel = '<p class="empty">本机程序已断开，正在重连…</p>' + panel;
     else if (!receivedState) panel = '<p class="empty">正在连接…</p>';
-    const heading = waiting ? '<h1>分享中</h1>' : joiningPage && !active ? button("返回","join-back",{type:"quiet",glyph:"back",iconOnly:true})+'<h1>加入分享</h1>' : appTitle;
+    const heading = waiting ? '<h1>分享中</h1>' : joiningPage && !active ? button("返回","join-back",
+      {type:"quiet",glyph:"back",iconOnly:true,disabled:Boolean(joinAddressSending || current.discovery?.connecting)})+'<h1>加入分享</h1>' : appTitle;
     const tools = active ? button("结束分享","end",{type:"quiet",glyph:"end"}) : joiningPage ? "" : button("设置","settings",{type:"quiet",glyph:"settings"});
     return `<header class="chrome"><div class="chrome-inner"><div class="flow-heading">${heading}</div><div class="tools">${tools}</div></div></header>
       <div class="body${receivedState && !terminal && !networkDown && (waiting || !active) ? " flow-body" : ""}">${panel}</div>`;
@@ -778,10 +797,12 @@
     const next = JSON.stringify([receivedState, terminal, sessionEnded, networkDown, current.active, current.linked, current.url, current.peer, current.devices, devicesOpen,
       current.addresses, current.canUpdate, availableUpdate?.latest, qrOpen, tab, choosingNative, [...downloadClicks.keys()], [...nativeSentFiles], [...desktopReceived],
       current.messageCount, messageList.map(message => message.id), unreadMessages, messageSending, messageNickname,
-      current.discovery, current.qrAvailable, joiningPage,
+      current.discovery, current.qrAvailable, joiningPage, joinSearching, joinAddressOpen, joinAddressError, joinAddressSending,
       current.files.map(({offset, ...file}) => file), [...jobByKey.values()].map(job => job.id)]);
     if (next !== signature) {
       const focused = host.contains(document.activeElement) ? document.activeElement : null;
+      const addressCursor = focused?.id === "join-url" ? [focused.selectionStart,focused.selectionEnd] : null;
+      const joinScroll = host.querySelector(".join-list")?.scrollTop || 0;
       const messageInput = focused?.id === "message-text" ? [focused.selectionStart,focused.selectionEnd] : null;
       const nearbyInput = focused?.id === "discovery-search" ? [focused.selectionStart,focused.selectionEnd] : null;
       const oldMessages = host.querySelector(".message-list");
@@ -828,6 +849,13 @@
       if (key && host.querySelector(`[data-action="${key}"][data-value="${value}"]`)) {
         host.querySelector(`[data-action="${key}"][data-value="${value}"]`).focus({preventScroll:true});
       }
+      const joinEditor = host.querySelector("#join-url");
+      if (addressCursor && joinEditor && !joinEditor.disabled) {
+        joinEditor.focus({preventScroll:true});
+        joinEditor.setSelectionRange(...addressCursor);
+      }
+      const joinList = host.querySelector(".join-list");
+      if (joinList) joinList.scrollTop = joinScroll;
       const newMessages = host.querySelector(".message-list");
       if (newMessages) newMessages.scrollTop = bottom ? newMessages.scrollHeight : oldScroll;
       const text = document.getElementById("message-text");
@@ -1067,17 +1095,21 @@
         return syncTrustManager();
       case "join":
         joiningPage = true;
+        joinSearching = true;
+        clearTimeout(joinSearchTimer);
+        joinSearchTimer = setTimeout(() => {joinSearching = false; render();},3800);
         return render();
       case "join-back":
         joiningPage = false;
+        clearTimeout(joinSearchTimer);
+        joinSearching = joinAddressOpen = false;
+        joinAddress = joinAddressError = "";
         return render();
       case "join-address":
-        return dialogView("输入连接地址", '<input id="join-url" type="url" aria-label="连接地址" placeholder="http://…" autocomplete="off" spellcheck="false">',
-          button("取消","close")+button("加入","join-address-confirm",{type:"primary"}));
-      case "join-address-confirm": {
-        const result = await api("/join/address","POST",{address:dialog.querySelector("#join-url").value.trim(),network:current.discovery?.address});
-        return location.replace(result.guestPath);
-      }
+        joinAddressOpen = !joinAddressOpen;
+        joinAddressError = "";
+        render();
+        return host.querySelector(joinAddressOpen ? "#join-url" : ".join-address-toggle")?.focus({preventScroll:true});
       case "desktop-leave":
         if (downloadClicks.size || jobByKey.size) return dialogView("断开连接？","<p>未完成的传输将停止。</p>",
           button("取消","close")+button("断开连接","desktop-leave-confirm",{type:"primary"}));
@@ -1318,6 +1350,14 @@
     if(pairingDialog){event.preventDefault();void handle("pairing-cancel","").catch(error=>showNotice(error.message));}
   });
   host.addEventListener("input", event => {
+    if (event.target.id === "join-url") {
+      joinAddress = event.target.value;
+      if (joinAddressError) {
+        joinAddressError = "";
+        render();
+      }
+      return;
+    }
     if (event.target.id !== "message-text") return;
     messageDraft = event.target.value;
     resizeMessageEditor(event.target);
@@ -1325,10 +1365,33 @@
     const send = host.querySelector('[data-action="message-send"]');
     if (send) send.disabled = messageSending || !messageDraft.trim();
   });
+  host.addEventListener("submit", async event => {
+    if (event.target.id !== "join-address-form") return;
+    event.preventDefault();
+    if (joinAddressSending || current.discovery?.connecting) return;
+    joinAddressError = "";
+    if (!joinAddress.trim()) {
+      joinAddressError = "请输入连接地址";
+    } else {
+      joinAddressSending = true;
+      render();
+      try {
+        const result = await api("/join/address","POST",{address:joinAddress.trim(),network:current.discovery?.address});
+        return location.replace(result.guestPath);
+      } catch (error) { joinAddressError = error.message; }
+      finally { joinAddressSending = false; }
+    }
+    render();
+    host.querySelector("#join-url")?.focus({preventScroll:true});
+  });
   host.addEventListener("pointerdown", event => {
     if (mobile && document.activeElement?.id === "message-text" && event.target.closest('[data-action="message-send"]')) event.preventDefault();
   });
   host.addEventListener("keydown", event => {
+    if (event.target.id === "join-url" && event.key === "Escape" && !event.isComposing) {
+      event.preventDefault();
+      void handle("join-address");
+    }
     if (!mobile && event.target.id === "message-text" && event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
       event.preventDefault(); void sendText();
     }

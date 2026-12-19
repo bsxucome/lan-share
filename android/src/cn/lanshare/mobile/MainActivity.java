@@ -148,7 +148,7 @@ public final class MainActivity extends Activity {
     private boolean scanning;
     private boolean scanBusy;
     private boolean connectionProblem;
-    private boolean startingHost;
+    private volatile boolean startingHost;
     private PhoneShareServer hosted;
     private PhoneShareServer retiredHost;
     private PhoneHostView hostView;
@@ -161,17 +161,15 @@ public final class MainActivity extends Activity {
     private final Runnable discoveryTick = new Runnable() {
         @Override public void run() { updateDiscovery(); discoveryHandler.postDelayed(this,1300); }
     };
-    private Button visibilityButton, otherButton, discoverButton, manageTrusted, manageBlocked;
-    private LinearLayout trustedRows, otherRows, otherPanel, managerRows, managerRoot;
-    private TextView trustedHeading, visibilityNote, discoveryNotice;
-    private EditText discoverySearch, managerSearch;
-    private String listSignature="", managerSignature="", managerTab="trusted", shownPair="", lastDiscoveryError="";
-    private boolean otherExpanded;
+    private Button manageTrusted, manageBlocked;
+    private LinearLayout joinRoot, joinRows, managerRows, managerRoot;
+    private TextView joinStatus, joinError;
+    private EditText managerSearch;
+    private String listSignature="", managerSignature="", managerTab="trusted", shownPair="";
     private PhoneSheet verifySheet;
     private TextView verifyTime, verifyStatus;
     private Button verifyConfirm;
     private CheckBox verifyRemember;
-    private Button[] modeButtons;
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -185,7 +183,7 @@ public final class MainActivity extends Activity {
             try {
                 PeerDiscovery service = new PeerDiscovery(this,new PeerDiscovery.Host() {
                     @Override public boolean available(String kind,boolean initiator) {
-                        return !guestActive && (!nativeHostActive || "phone".equals(kind));
+                        return initiator ? !guestActive && !nativeHostActive && !startingHost : nativeHostActive;
                     }
                     @Override public boolean hosting(){return nativeHostActive;}
                     @Override public PeerDiscovery.Share openHost(PeerDiscovery.NetworkInfo network) throws Exception {
@@ -193,15 +191,17 @@ public final class MainActivity extends Activity {
                         runOnUiThread(task);
                         return task.get(12,TimeUnit.SECONDS);
                     }
-                    @Override public void openedClient(PeerDiscovery.Link link) {
-                        try {
-                            WifiShareRelay relay = new WifiShareRelay(new URL(link.url),link::open);
-                            runOnUiThread(() -> {
-                                if(isFinishing() || isDestroyed()){relay.close();return;}
+                    @Override public void openedClient(PeerDiscovery.Link link) throws Exception {
+                        WifiShareRelay relay = new WifiShareRelay(new URL(link.url),link::open);
+                        FutureTask<Void> connect = new FutureTask<>(() -> {
+                                if(isFinishing() || isDestroyed() || hosted!=null || joinRoot==null || !joinRoot.isShown())throw new IOException("已取消加入");
                                 WifiShareRelay old=secureRoutes.put(link.url,relay);if(old!=null)old.close();
                                 connection=link.url;showWeb();
-                            });
-                        } catch(IOException error) { throw new IllegalStateException(error); }
+                                return null;
+                        });
+                        runOnUiThread(connect);
+                        try { connect.get(10,TimeUnit.SECONDS); }
+                        catch(Exception error) { connect.cancel(false);relay.close();throw error; }
                     }
                 });
                 if (isFinishing() || isDestroyed()) service.close(); else discovery = service;
@@ -349,7 +349,8 @@ public final class MainActivity extends Activity {
     }
 
     private void showHome() {
-        managerRoot=null;
+        managerRoot = null;
+        joinRoot = null;
         hostView = null;
         connectionProblem = false;
         scanning = false;
@@ -358,85 +359,113 @@ public final class MainActivity extends Activity {
         LinearLayout screen = column();
         screen.setBackgroundColor(PhoneHostView.SURFACE);
         applyBars(PhoneHostView.SURFACE, true);
-        LinearLayout header = new LinearLayout(this);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(21),dp(13),dp(21),dp(13));
-        ImageView brand = new ImageView(this);
-        brand.setImageResource(R.drawable.ic_share_swap);
-        brand.setBackground(background(PhoneHostView.ACCENT,11));
-        brand.setPadding(dp(7),dp(7),dp(7),dp(7));
-        header.addView(brand,new LinearLayout.LayoutParams(dp(35),dp(35)));
-        TextView title = text("局域网分享",19,true);
-        title.setPadding(dp(10),0,0,0);
-        if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
-        header.addView(title,new LinearLayout.LayoutParams(0,-2,1));
-        homeNetworkLabel = text("",12,false);
-        homeNetworkLabel.setTextColor(HOME_MUTED);
-        header.addView(homeNetworkLabel,new LinearLayout.LayoutParams(-2,-2));
+        LinearLayout header = horizontal();
+        header.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(20),dp(8),dp(20),dp(8));
+        Button settings = homeControl("设置",0,false,view -> showSettings());
+        header.addView(settings,new LinearLayout.LayoutParams(-2,dp(44)));
         screen.addView(header,new LinearLayout.LayoutParams(-1,-2));
-
-        LinearLayout form = column();
-        form.setBackgroundColor(PhoneHostView.SURFACE);
-        form.setPadding(dp(20),dp(23),dp(20),dp(18));
-        createDiscoveryHome(form);
-        LinearLayout actions = new LinearLayout(this);
-        LinearLayout.LayoutParams scanSpace = new LinearLayout.LayoutParams(0,dp(53),1);
-        scanSpace.rightMargin=dp(10);
-        actions.addView(homeControl("扫一扫",R.drawable.ic_scan_connection,false,view -> requestScan()),scanSpace);
-        actions.addView(homeControl(hosted==null ? "开启分享" : "查看连接码",R.drawable.ic_share_qr,false,view -> requestPhoneHost()),new LinearLayout.LayoutParams(0,dp(53),1));
-        LinearLayout.LayoutParams actionSpace=new LinearLayout.LayoutParams(-1,-2);actionSpace.topMargin=dp(16);
-        form.addView(actions,actionSpace);
-
-        Button enter = button("输入连接地址",false,view -> showAddressSheet());
-        iconLabel(enter,"输入连接地址",R.drawable.ic_connection_link,HOME_MUTED);
-        enter.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        enter.setTextColor(PhoneHostView.INK);
-        enter.setStateListAnimator(null);
-        enter.setBackground(new RippleDrawable(ColorStateList.valueOf(HOME_PRESS),homeOutline(HOME_LINE,13),null));
-        Drawable arrow=getDrawable(R.drawable.ic_chevron_right).mutate();
-        arrow.setBounds(0,0,dp(16),dp(16));
-        enter.setCompoundDrawables(null,null,arrow,null);
-        LinearLayout.LayoutParams manual = new LinearLayout.LayoutParams(-1,dp(53));
-        manual.topMargin=dp(13);
-        form.addView(enter,manual);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
+        LinearLayout form = column();
+        form.setBackgroundColor(PhoneHostView.SURFACE);
+        form.setGravity(Gravity.CENTER);
+        form.setPadding(dp(28),dp(16),dp(28),dp(72));
+        LinearLayout content = column();
+        content.setBackgroundColor(Color.TRANSPARENT);
+        content.setGravity(Gravity.CENTER_HORIZONTAL);
+        int width = Math.min(dp(360),getResources().getDisplayMetrics().widthPixels-dp(56));
+        ImageView mark = new ImageView(this);
+        mark.setImageResource(R.drawable.ic_share_devices);
+        mark.setColorFilter(PhoneHostView.ACCENT);
+        mark.setPadding(dp(15),dp(15),dp(15),dp(15));
+        mark.setBackground(background(0xffe6edf1,18));
+        content.addView(mark,new LinearLayout.LayoutParams(dp(68),dp(68)));
+        TextView title = text("局域网分享",28,true);
+        title.setGravity(Gravity.CENTER);
+        if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
+        appendSpace(content,title,16,-2);
+        Button start=homeControl(hosted==null?"开启分享":"返回分享",0,true,view->requestPhoneHost());
+        appendSpace(content,start,24,dp(51));
+        if(hosted==null)appendSpace(content,homeControl("加入分享",0,false,view->showJoin()),9,dp(51));
+        homeNetworkLabel=text("",12,false);
+        homeNetworkLabel.setTextColor(HOME_MUTED);
+        homeNetworkLabel.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams networkSpace=new LinearLayout.LayoutParams(-2,-2);
+        networkSpace.topMargin=dp(16);
+        content.addView(homeNetworkLabel,networkSpace);
+        form.addView(content,new LinearLayout.LayoutParams(width,-2));
         scroll.addView(form,new ScrollView.LayoutParams(-1,-2));
         screen.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
-        LinearLayout footerArea=column();
-        footerArea.setBackgroundColor(PhoneHostView.SURFACE);
-        footerArea.setPadding(dp(20),0,dp(20),dp(12));
-        addHomeDivider(footerArea);
-        Button downloads = button("下载记录", false, view -> showDownloads());
-        iconLabel(downloads,"下载记录",R.drawable.ic_download_history,HOME_MUTED);
-        downloads.setTextColor(HOME_MUTED);
-        downloads.setTextSize(13);
-        downloads.setStateListAnimator(null);
-        downloads.setBackground(homeRipple(Color.TRANSPARENT, 10));
-        LinearLayout footer = new LinearLayout(this);
-        footer.setGravity(Gravity.CENTER);
-        footer.addView(downloads,new LinearLayout.LayoutParams(0,dp(48),1));
-        View divider = new View(this);
-        divider.setBackgroundColor(HOME_LINE);
-        footer.addView(divider,new LinearLayout.LayoutParams(dp(1),dp(30)));
-        Button updates = button("检查更新", false, view -> {
-            if (hosted != null || startingHost) toast("请先结束分享再更新");
-            else updater.check(true);
-        });
-        iconLabel(updates,"检查更新",R.drawable.ic_refresh_share,HOME_MUTED);
-        updates.setTextColor(HOME_MUTED);
-        updates.setTextSize(13);
-        updates.setStateListAnimator(null);
-        updates.setBackground(homeRipple(Color.TRANSPARENT, 10));
-        footer.addView(updates,new LinearLayout.LayoutParams(0,dp(48),1));
-        footerArea.addView(footer,new LinearLayout.LayoutParams(-1,-2));
-        screen.addView(footerArea,new LinearLayout.LayoutParams(-1,-2));
-        screen.setFocusableInTouchMode(true);
-        homeRoot = screen;
+        homeRoot=screen;
         setContentView(screen);
-        screen.requestFocus();
         updateHomeNetwork();
+    }
+
+    private void showSettings() {
+        PhoneSheet sheet=new PhoneSheet(this,"设置");
+        appendSpace(sheet.body,homeControl("信任设备",0,false,view->{sheet.dialog.dismiss();showTrustManager();}),0,dp(49));
+        appendSpace(sheet.body,homeControl("下载记录",0,false,view->{sheet.dialog.dismiss();showDownloads();}),8,dp(49));
+        appendSpace(sheet.body,homeControl("检查更新",0,false,view->{
+            sheet.dialog.dismiss();
+            if(hosted!=null||startingHost)toast("请先结束分享再更新");
+            else updater.check(true);
+        }),8,dp(49));
+        sheet.show(null);
+    }
+
+    private void showJoin() {
+        if(hosted!=null||startingHost)return;
+        scanning=false;
+        closeCamera();
+        closeWeb();
+        applyBars(PhoneHostView.SURFACE,true);
+        LinearLayout root=column();
+        root.setBackgroundColor(PhoneHostView.SURFACE);
+        LinearLayout header=horizontal();
+        header.setPadding(dp(18),dp(8),dp(18),dp(8));
+        Button back=homeControl("",R.drawable.ic_back_share,false,view->showHome());
+        back.setContentDescription("返回");
+        header.addView(back,new LinearLayout.LayoutParams(dp(44),dp(44)));
+        TextView title=text("加入分享",19,true);
+        title.setPadding(dp(12),0,0,0);
+        header.addView(title);
+        root.addView(header,new LinearLayout.LayoutParams(-1,-2));
+        addHomeDivider(root);
+
+        ScrollView scroll=new ScrollView(this);
+        LinearLayout body=column();
+        body.setBackgroundColor(PhoneHostView.SURFACE);
+        body.setPadding(dp(18),dp(19),dp(18),dp(20));
+        LinearLayout card=column();
+        card.setBackground(homeOutline(HOME_LINE,18));
+        card.setPadding(dp(14),dp(13),dp(14),dp(14));
+        LinearLayout listHeader=horizontal();
+        listHeader.addView(text("可加入的分享",17,true),new LinearLayout.LayoutParams(0,-2,1));
+        joinStatus=text("",12,false);
+        joinStatus.setTextColor(0xff2b735d);
+        listHeader.addView(joinStatus,new LinearLayout.LayoutParams(-2,-2));
+        card.addView(listHeader);
+        joinRows=column();
+        joinRows.setBackgroundColor(Color.TRANSPARENT);
+        appendSpace(card,joinRows,8,-2);
+        joinError=text("",12,false);
+        joinError.setTextColor(HOME_MUTED);
+        appendSpace(card,joinError,3,-2);
+        addHomeDivider(card);
+        LinearLayout actions=horizontal();
+        LinearLayout.LayoutParams scanSpace=new LinearLayout.LayoutParams(0,dp(48),1);
+        scanSpace.rightMargin=dp(8);
+        actions.addView(homeControl("扫一扫",R.drawable.ic_scan_connection,false,view->requestScan()),scanSpace);
+        actions.addView(homeControl("输入连接地址",0,false,view->showAddressSheet()),new LinearLayout.LayoutParams(0,dp(48),1));
+        appendSpace(card,actions,13,-2);
+        body.addView(card,new LinearLayout.LayoutParams(-1,-2));
+        scroll.addView(body,new ScrollView.LayoutParams(-1,-2));
+        root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        listSignature="";
+        joinRoot=root;
+        setContentView(root);
         updateDiscovery();
     }
 
@@ -460,31 +489,6 @@ public final class MainActivity extends Activity {
         field.addTextChangedListener(new TextWatcher(){public void beforeTextChanged(CharSequence s,int start,int count,int after){}public void onTextChanged(CharSequence s,int start,int before,int count){changed.run();}public void afterTextChanged(Editable s){}});
         return field;
     }
-    private void createDiscoveryHome(LinearLayout form){
-        listSignature="";
-        LinearLayout heading=horizontal();TextView title=text("附近设备",21,true);heading.addView(title,new LinearLayout.LayoutParams(0,-2,1));
-        visibilityButton=homeControl("仅信任设备",0,false,view->showTrustManager());visibilityButton.setTextSize(12);
-        heading.addView(visibilityButton,new LinearLayout.LayoutParams(-2,dp(36)));appendSpace(form,heading,0,-2);
-        LinearLayout trustedTitle=horizontal();trustedHeading=text("已信任设备",14,true);trustedTitle.addView(trustedHeading,new LinearLayout.LayoutParams(0,-2,1));
-        Button manage=button("管理",false,view->showTrustManager());manage.setTextColor(PhoneHostView.ACCENT);manage.setBackground(homeRipple(Color.TRANSPARENT,8));manage.setStateListAnimator(null);
-        trustedTitle.addView(manage,new LinearLayout.LayoutParams(-2,dp(41)));appendSpace(form,trustedTitle,9,-2);
-        trustedRows=column();trustedRows.setPadding(dp(11),dp(2),dp(11),dp(2));trustedRows.setBackground(homeOutline(HOME_LINE,15));appendSpace(form,trustedRows,0,-2);
-        LinearLayout otherCard=column();otherCard.setPadding(dp(11),0,dp(11),0);otherCard.setBackground(homeOutline(HOME_LINE,13));appendSpace(form,otherCard,12,-2);
-        otherButton=button("其他设备",false,view->{
-            otherExpanded=!otherExpanded;
-            updateDiscovery();
-        });otherButton.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);otherButton.setTextColor(INK);otherButton.setBackground(homeRipple(Color.TRANSPARENT,8));otherButton.setStateListAnimator(null);
-        otherCard.addView(otherButton,new LinearLayout.LayoutParams(-1,dp(48)));
-        otherPanel=column();otherPanel.setBackgroundColor(Color.WHITE);
-        discoverySearch=searchField("搜索设备昵称或 IP",()->{listSignature="";updateDiscovery();});appendSpace(otherPanel,discoverySearch,0,dp(40));
-        ScrollView scroll=new ScrollView(this);otherRows=column();otherRows.setBackgroundColor(Color.WHITE);scroll.addView(otherRows,new ScrollView.LayoutParams(-1,-2));
-        appendSpace(otherPanel,scroll,4,dp(172));otherCard.addView(otherPanel,new LinearLayout.LayoutParams(-1,-2));
-        discoverButton=homeControl("发现新设备",R.drawable.ic_scan_connection,true,view->{
-            if(discovery==null){toast("自动发现暂不可用");return;}
-            boolean open="public".equals(discovery.snapshot().optString("mode"));discovery.setMode(open?"trusted":"public");otherExpanded=!open;updateDiscovery();
-        });appendSpace(form,discoverButton,12,dp(46));
-        discoveryNotice=text("",12,false);discoveryNotice.setTextColor(HOME_MUTED);appendSpace(form,discoveryNotice,5,-2);
-    }
     private String timeLeft(long until){
         long seconds=Math.max(0,(until-System.currentTimeMillis()+999)/1000);
         return String.format(Locale.ROOT,"%02d:%02d",seconds/60,seconds%60);
@@ -492,32 +496,11 @@ public final class MainActivity extends Activity {
     private void updateText(TextView view,String value){if(!value.contentEquals(view.getText()))view.setText(value);}
     private void updateDiscovery(){
         updateHomeNetwork();
-        if(discovery==null){
-            if(homeRoot!=null&&homeRoot.isShown()&&trustedRows!=null&&trustedRows.getChildCount()==0){TextView empty=text("正在发现设备",13,false);empty.setPadding(dp(12),dp(12),dp(12),dp(12));trustedRows.addView(empty);}
-            return;
-        }
-        JSONObject state=discovery.snapshot();
-        String mode=state.optString("mode","trusted");
-        JSONArray trusted=state.optJSONArray("trusted"),others=state.optJSONArray("others"),blocked=state.optJSONArray("blocked");
-        if(homeRoot!=null&&homeRoot.isShown()&&trustedRows!=null){
-            boolean isPublic="public".equals(mode);
-            updateText(visibilityButton,isPublic?"公开可见 · "+timeLeft(state.optLong("until")):"hidden".equals(mode)?"隐藏设备":"仅信任设备");
-            visibilityButton.setTextColor(isPublic?0xff2b735d:PhoneHostView.ACCENT);
-            updateText(trustedHeading,"已信任设备  "+trusted.length());updateText(otherButton,"其他设备  "+others.length()+"   "+(otherExpanded?"⌄":"›"));
-            otherPanel.setVisibility(otherExpanded?View.VISIBLE:View.GONE);
-            updateText(discoverButton,isPublic?"关闭公开发现":"发现新设备");
-            String error=state.optString("error");updateText(discoveryNotice,error);discoveryNotice.setVisibility(error.isEmpty()?View.GONE:View.VISIBLE);
-            String search=discoverySearch.getText().toString();
-            String signature=trusted.toString()+others.toString()+search+mode;
-            if(!signature.equals(listSignature)){
-                listSignature=signature;renderDeviceRows(trustedRows,trusted,"",false,true,false);
-                renderDeviceRows(otherRows,others,search,false,false,false);
-            }
-        }
+        JSONObject state=discovery==null?null:discovery.snapshot();
+        if(joinRoot!=null&&joinRoot.isShown())updateJoinRows(state);
+        if(state==null)return;
+        JSONArray trusted=state.optJSONArray("trusted"),blocked=state.optJSONArray("blocked");
         if(managerRoot!=null&&managerRoot.isShown()){
-            updateText(visibilityNote,"public".equals(mode)?"公开可见剩余 "+timeLeft(state.optLong("until")):"hidden".equals(mode)?"其他设备无法发现本机":"仅已信任设备可发现本机");
-            String[] values={"trusted","public","hidden"};
-            for(int i=0;i<modeButtons.length;i++){boolean selected=values[i].equals(mode);if(modeButtons[i].isSelected()!=selected){modeButtons[i].setSelected(selected);modeButtons[i].setTextColor(selected?Color.WHITE:HOME_MUTED);modeButtons[i].setBackground(homeRipple(selected?PhoneHostView.ACCENT:Color.WHITE,9));}}
             updateText(manageTrusted,"已信任 "+trusted.length());updateText(manageBlocked,"已屏蔽 "+blocked.length());
             for(Button tab:new Button[]{manageTrusted,manageBlocked}){
                 boolean selected=tab==manageTrusted?"trusted".equals(managerTab):"blocked".equals(managerTab);
@@ -526,7 +509,7 @@ public final class MainActivity extends Activity {
             }
             JSONArray list="blocked".equals(managerTab)?blocked:trusted;
             String search=managerSearch.getText().toString(),signature=managerTab+list.toString()+search;
-            if(!signature.equals(managerSignature)){managerSignature=signature;renderDeviceRows(managerRows,list,search,true,true,"blocked".equals(managerTab));}
+            if(!signature.equals(managerSignature)){managerSignature=signature;renderDeviceRows(managerRows,list,search,"blocked".equals(managerTab));}
         }
         JSONObject pending=state.optJSONObject("pairing");
         if(pending==null){if(verifySheet!=null){shownPair="";verifySheet.dialog.dismiss();verifySheet=null;}return;}
@@ -538,31 +521,113 @@ public final class MainActivity extends Activity {
             verifyRemember.setEnabled(!confirmed);updateText(verifyStatus,confirmed?"已确认，等待对方确认":"");
         }
     }
-    private void renderDeviceRows(LinearLayout container,JSONArray devices,String search,boolean management,boolean trusted,boolean blocked){
+    private void updateJoinRows(JSONObject state){
+        boolean ready=state!=null&&state.optBoolean("ready");
+        String error=state==null?"":state.optString("error");
+        updateText(joinStatus,ready?"正在查找":"");
+        updateText(joinError,error);
+        joinError.setVisibility(error.isEmpty()?View.GONE:View.VISIBLE);
+        String connecting=state==null?"":state.optString("connecting");
+        JSONArray hosts=new JSONArray();
+        if(state!=null) for(String key:new String[]{"trusted","others"}){
+            JSONArray devices=state.optJSONArray(key);
+            for(int i=0;i<devices.length();i++){
+                JSONObject device=devices.optJSONObject(i);
+                if(device!=null&&device.optBoolean("online"))hosts.put(device);
+            }
+        }
+        String signature=hosts.toString()+connecting;
+        if(signature.equals(listSignature))return;
+        listSignature=signature;
+        joinRows.removeAllViews();
+        for(int i=0;i<hosts.length();i++){
+            JSONObject host=hosts.optJSONObject(i);
+            if(i>0)addHomeDivider(joinRows);
+            LinearLayout row=deviceRow(host,host.optString("ip"));
+            String id=host.optString("id");
+            row.setBackground(homeRipple(Color.WHITE,10));
+            if(connecting.isEmpty()){
+                row.setOnClickListener(view->{discovery.request(id);updateDiscovery();});
+                row.setFocusable(true);
+                row.setContentDescription(host.optString("name")+"，"+host.optString("ip")+"，加入分享");
+            }
+            if(id.equals(connecting)){
+                TextView progress=text("连接中…",12,false);
+                progress.setTextColor(HOME_MUTED);
+                row.addView(progress);
+            }else{
+                ImageView arrow=new ImageView(this);
+                arrow.setImageResource(R.drawable.ic_chevron_right);
+                row.addView(arrow,new LinearLayout.LayoutParams(dp(18),dp(18)));
+            }
+            joinRows.addView(row,new LinearLayout.LayoutParams(-1,-2));
+        }
+        if(hosts.length()==0){
+            LinearLayout empty=column();
+            empty.setBackgroundColor(Color.TRANSPARENT);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(0,dp(19),0,dp(21));
+            empty.addView(text("暂无可加入的分享",15,true));
+            TextView help=text("请在另一台设备开启分享。",12,false);
+            help.setTextColor(HOME_MUTED);
+            appendSpace(empty,help,4,-2);
+            help.setGravity(Gravity.CENTER);
+            joinRows.addView(empty,new LinearLayout.LayoutParams(-1,-2));
+        }
+    }
+
+    private LinearLayout deviceRow(JSONObject device,String details){
+        LinearLayout row=horizontal();
+        row.setPadding(dp(5),dp(9),dp(5),dp(9));
+        ImageView mark=new ImageView(this);
+        mark.setImageResource("computer".equals(device.optString("kind"))?R.drawable.ic_peer_monitor:R.drawable.ic_peer_phone);
+        mark.setColorFilter(PhoneHostView.ACCENT);
+        mark.setPadding(dp(9),dp(9),dp(9),dp(9));
+        mark.setBackground(background(0xffe7edf1,10));
+        LinearLayout.LayoutParams iconSpace=new LinearLayout.LayoutParams(dp(42),dp(42));
+        iconSpace.rightMargin=dp(10);
+        row.addView(mark,iconSpace);
+        LinearLayout info=column();
+        info.setBackgroundColor(Color.TRANSPARENT);
+        TextView label=text(device.optString("name"),15,true);
+        label.setMaxLines(2);
+        info.addView(label);
+        TextView detail=text(details,12,false);
+        detail.setTextColor(HOME_MUTED);
+        info.addView(detail);
+        row.addView(info,new LinearLayout.LayoutParams(0,-2,1));
+        return row;
+    }
+
+    private void renderDeviceRows(LinearLayout container,JSONArray devices,String search,boolean blocked){
         container.removeAllViews();String query=search.toLowerCase(Locale.ROOT).trim();
         for(int i=0;i<devices.length();i++){
             JSONObject device=devices.optJSONObject(i);if(device==null)continue;
             String id=device.optString("id"),name=device.optString("name"),ip=device.optString("ip");
             if(!(name+" "+ip).toLowerCase(Locale.ROOT).contains(query))continue;
             if(container.getChildCount()>0)addHomeDivider(container);
-            LinearLayout row=horizontal();row.setPadding(0,dp(9),0,dp(9));
-            ImageView mark=new ImageView(this);mark.setImageResource("computer".equals(device.optString("kind"))?R.drawable.ic_peer_monitor:R.drawable.ic_peer_phone);
-            mark.setColorFilter(PhoneHostView.ACCENT);mark.setPadding(dp(9),dp(9),dp(9),dp(9));mark.setBackground(background(0xffe7edf1,10));
-            LinearLayout.LayoutParams iconSpace=new LinearLayout.LayoutParams(dp(42),dp(42));iconSpace.rightMargin=dp(10);row.addView(mark,iconSpace);
-            LinearLayout info=column();info.setBackgroundColor(Color.TRANSPARENT);TextView label=text(name,15,true);label.setMaxLines(2);info.addView(label);
-            TextView details=text((management?(device.optBoolean("online")?"在线 · ":"离线 · "):"")+ip,12,false);details.setTextColor(HOME_MUTED);info.addView(details);
-            row.addView(info,new LinearLayout.LayoutParams(0,-2,1));
-            if(management){
-                Button revoke=homeControl(blocked?"解除屏蔽":"取消信任",0,false,view->{discovery.manage(id,blocked?"unblock":"revoke");updateDiscovery();});revoke.setTextSize(12);revoke.setPadding(dp(7),0,dp(7),0);
-                row.addView(revoke,new LinearLayout.LayoutParams(-2,dp(38)));
-                if(!blocked){Button block=button("屏蔽",false,view->{discovery.manage(id,"block");updateDiscovery();});block.setTextColor(HOME_MUTED);block.setBackground(homeRipple(Color.TRANSPARENT,8));block.setPadding(dp(5),0,dp(5),0);block.setTextSize(12);row.addView(block,new LinearLayout.LayoutParams(-2,dp(38)));}
-            }else{
-                if(!trusted){Button block=button("屏蔽",false,view->{discovery.manage(id,"block");updateDiscovery();});block.setTextSize(12);block.setPadding(dp(4),0,dp(4),0);block.setTextColor(HOME_MUTED);block.setBackground(homeRipple(Color.TRANSPARENT,8));row.addView(block,new LinearLayout.LayoutParams(-2,dp(40)));}
-                Button connect=homeControl(device.optBoolean("online")?"连接":"离线",0,false,view->{discovery.request(id);updateDiscovery();});connect.setTextSize(13);connect.setEnabled(device.optBoolean("online"));row.addView(connect,new LinearLayout.LayoutParams(dp(63),dp(40)));
+            LinearLayout row=deviceRow(device,ip);
+            Button revoke=homeControl(blocked?"解除屏蔽":"取消信任",0,false,view->{discovery.manage(id,blocked?"unblock":"revoke");updateDiscovery();});
+            revoke.setTextSize(12);
+            revoke.setPadding(dp(7),0,dp(7),0);
+            row.addView(revoke,new LinearLayout.LayoutParams(-2,dp(38)));
+            if(!blocked){
+                Button block=button("屏蔽",false,view->{discovery.manage(id,"block");updateDiscovery();});
+                block.setTextColor(HOME_MUTED);
+                block.setBackground(homeRipple(Color.TRANSPARENT,8));
+                block.setPadding(dp(5),0,dp(5),0);
+                block.setTextSize(12);
+                row.addView(block,new LinearLayout.LayoutParams(-2,dp(38)));
             }
             container.addView(row,new LinearLayout.LayoutParams(-1,-2));
         }
-        if(container.getChildCount()==0){TextView empty=text("暂无设备",13,false);empty.setTextColor(HOME_MUTED);empty.setGravity(Gravity.CENTER);empty.setPadding(0,dp(17),0,dp(17));container.addView(empty,new LinearLayout.LayoutParams(-1,-2));}
+        if(container.getChildCount()==0){
+            TextView empty=text("暂无设备",13,false);
+            empty.setTextColor(HOME_MUTED);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(0,dp(17),0,dp(17));
+            container.addView(empty,new LinearLayout.LayoutParams(-1,-2));
+        }
     }
     private void showTrustManager(){
         if(discovery==null){toast("自动发现暂不可用");return;}
@@ -573,11 +638,11 @@ public final class MainActivity extends Activity {
         header.addView(back,new LinearLayout.LayoutParams(dp(40),dp(40)));TextView title=text("信任设备",19,true);title.setPadding(dp(12),0,0,0);header.addView(title);
         root.addView(header,new LinearLayout.LayoutParams(-1,-2));
         ScrollView scroll=new ScrollView(this);LinearLayout body=column();body.setBackgroundColor(PhoneHostView.SURFACE);body.setPadding(dp(18),dp(13),dp(18),dp(20));
-        LinearLayout visibility=column();visibility.setBackground(homeOutline(HOME_LINE,15));visibility.setPadding(dp(13),dp(13),dp(13),dp(13));visibility.addView(text("设备可见性",15,true));
-        visibilityNote=text("",12,false);visibilityNote.setTextColor(HOME_MUTED);appendSpace(visibility,visibilityNote,5,-2);
-        LinearLayout modes=horizontal();modeButtons=new Button[3];String[] values={"trusted","public","hidden"},labels={"仅信任设备","公开5分钟","隐藏"};
-        for(int i=0;i<3;i++){String value=values[i];Button control=button(labels[i],false,view->{discovery.setMode(value);updateDiscovery();});control.setTextSize(12);control.setPadding(dp(4),0,dp(4),0);modeButtons[i]=control;modes.addView(control,new LinearLayout.LayoutParams(0,dp(40),1));}
-        appendSpace(visibility,modes,10,-2);body.addView(visibility,new LinearLayout.LayoutParams(-1,-2));
+        CheckBox discoveryPreference=new CheckBox(this);
+        discoveryPreference.setText("允许信任设备自动找到我开启的分享");
+        discoveryPreference.setChecked(!"hidden".equals(discovery.snapshot().optString("visibility")));
+        discoveryPreference.setOnCheckedChangeListener((control,enabled)->discovery.setTrustedDiscovery(enabled));
+        body.addView(discoveryPreference,new LinearLayout.LayoutParams(-1,dp(48)));
         LinearLayout tabs=horizontal();manageTrusted=button("已信任",false,view->{managerTab="trusted";managerSignature="";updateDiscovery();});manageBlocked=button("已屏蔽",false,view->{managerTab="blocked";managerSignature="";updateDiscovery();});
         for(Button item:new Button[]{manageTrusted,manageBlocked}){item.setBackground(homeRipple(Color.TRANSPARENT,8));item.setTextColor(INK);tabs.addView(item,new LinearLayout.LayoutParams(-2,dp(43)));}
         appendSpace(body,tabs,15,-2);managerSearch=searchField("搜索设备",()->{managerSignature="";updateDiscovery();});appendSpace(body,managerSearch,5,dp(41));
@@ -608,10 +673,7 @@ public final class MainActivity extends Activity {
         sheet.show(null);
     }
     private PeerDiscovery.Share openNativeHost(PeerDiscovery.NetworkInfo network)throws IOException{
-        if(isFinishing()||isDestroyed()||guestActive)throw new IOException("当前连接不可用");
-        if(hosted==null){
-            hosted=new PhoneShareServer(this,network.address,network.bits,network.wifi,true);nativeHostActive=true;showPhoneHost();
-        }else if(!hosted.localIp().equals(network.address.getHostAddress()))throw new IOException("请先结束当前分享");
+        if(isFinishing()||isDestroyed()||guestActive||hosted==null||network==null||!hosted.localIp().equals(network.address.getHostAddress()))throw new IOException("分享已结束");
         PhoneShareServer server=hosted;return new PeerDiscovery.Share(server.internalUrl(),server::listening,server::associate);
     }
 
@@ -635,7 +697,7 @@ public final class MainActivity extends Activity {
     }
 
     private void requestPhoneHost() {
-        if (hosted != null) { showPhoneHost(); hostView.openCode(); return; }
+        if (hosted != null) { showPhoneHost(); return; }
         if (Build.VERSION.SDK_INT <= 28
                 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, HOST_STORAGE_REQUEST);
@@ -647,7 +709,7 @@ public final class MainActivity extends Activity {
             PhoneShareServer session = null;
             try {
                 HostAddress endpoint = hostAddress();
-                if (endpoint != null) session = new PhoneShareServer(this, endpoint.address, endpoint.prefixLength, endpoint.wifi);
+                if (endpoint != null) session = new PhoneShareServer(this, endpoint.address, endpoint.prefixLength, endpoint.wifi,true);
             } catch (IOException | RuntimeException ignored) {}
             PhoneShareServer created = session;
             runOnUiThread(() -> {
@@ -659,6 +721,7 @@ public final class MainActivity extends Activity {
                 if (created == null) { toast("请先连接 Wi-Fi 或开启手机热点"); return; }
                 hosted = created;
                 nativeHostActive = true;
+                if(discovery!=null)discovery.refresh();
                 showPhoneHost();
             });
         });
@@ -710,10 +773,37 @@ public final class MainActivity extends Activity {
         closeWeb();
         applyBars(PhoneHostView.SURFACE, true);
         hostView = new PhoneHostView(this, hosted, this::showHome, this::endPhoneHost,
-                this::pickHostFiles, this::showDownloads, entry -> {
+                this::pickHostFiles, this::showDownloads, this::discoveryLabel, this::showVisibility, entry -> {
                     if (entry.file != null) worker.execute(() -> openLocalFile(null, entry.file, PhoneShareStorage.mime(entry.name)));
                 });
         setContentView(hostView);
+    }
+
+    private String discoveryLabel() {
+        if(discovery==null)return null;
+        JSONObject state=discovery.snapshot();
+        if(!state.optBoolean("ready"))return null;
+        return "public".equals(state.optString("mode"))?"新设备可发现 · "+timeLeft(state.optLong("until"))+" · 关闭":"让新设备找到我";
+    }
+
+    private void showVisibility() {
+        if(discovery==null||hosted==null)return;
+        JSONObject state=discovery.snapshot();
+        if("public".equals(state.optString("mode"))){
+            discovery.makeDiscoverable(false);
+            return;
+        }
+        PhoneSheet sheet=new PhoneSheet(this,"让新设备找到我");
+        TextView text=text("同一局域网的新设备可在「加入分享」里找到你。5 分钟后自动关闭，首次连接仍需核对验证码。",14,false);
+        text.setTextColor(HOME_MUTED);
+        sheet.body.addView(text,new LinearLayout.LayoutParams(-1,-2));
+        LinearLayout buttons=horizontal();
+        LinearLayout.LayoutParams first=new LinearLayout.LayoutParams(0,dp(47),1);
+        first.rightMargin=dp(8);
+        buttons.addView(homeControl("取消",0,false,view->sheet.dialog.dismiss()),first);
+        buttons.addView(homeControl("开启 5 分钟",0,true,view->{discovery.makeDiscoverable(true);sheet.dialog.dismiss();}),new LinearLayout.LayoutParams(0,dp(47),1));
+        appendSpace(sheet.body,buttons,16,-2);
+        sheet.show(null);
     }
 
     private void endPhoneHost() {
@@ -721,6 +811,7 @@ public final class MainActivity extends Activity {
         PhoneShareServer previous = retiredHost;
         hosted = null;
         nativeHostActive = false;
+        if(discovery!=null)discovery.endHosting();
         retiredHost = session;
         if (previous != null) connectorClose(previous);
         if (session != null) {
@@ -1404,10 +1495,10 @@ public final class MainActivity extends Activity {
         back.setImageResource(R.drawable.ic_back_share);
         back.setColorFilter(Color.WHITE);
         back.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        back.setContentDescription("返回首页");
+        back.setContentDescription(joinRoot==null?"返回首页":"返回加入分享");
         back.setBackground(homeRipple(0x99131b21, 22));
         back.setFocusable(true);
-        back.setOnClickListener(view -> showHome());
+        back.setOnClickListener(view -> {if(joinRoot!=null)showJoin();else showHome();});
         FrameLayout.LayoutParams backSpace = new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP | Gravity.START);
         backSpace.leftMargin = dp(12);
         backSpace.topMargin = dp(5);
@@ -1576,7 +1667,8 @@ public final class MainActivity extends Activity {
         if (hasFocus) updateHomeNetwork();
     }
     @Override public void onBackPressed() {
-        if ((managerRoot!=null&&managerRoot.isShown()) || web != null || scanning || connectionProblem || hostView != null) showHome();
+        if(scanning && joinRoot!=null)showJoin();
+        else if ((joinRoot!=null&&joinRoot.isShown()) || (managerRoot!=null&&managerRoot.isShown()) || web != null || scanning || connectionProblem || hostView != null) showHome();
         else super.onBackPressed();
     }
     @Override protected void onDestroy() {

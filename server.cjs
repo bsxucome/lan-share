@@ -8,7 +8,7 @@ const { execFile, spawn } = require("node:child_process");
 const { promisify } = require("node:util");
 const { pipeline } = require("node:stream/promises");
 const sea = require("node:sea");
-const {Discovery} = sea.isSea() ? (() => {
+const {Discovery,localSubnet} = sea.isSea() ? (() => {
   const module = {exports:{}};
   new Function("require","module","exports",Buffer.from(sea.getAsset("discovery.cjs")).toString("utf8"))(require,module,module.exports);
   return module.exports;
@@ -34,6 +34,8 @@ const endedListeners = new Map();
 const endedNoticeDuration = 5 * 60 * 1000;
 const maxEndedListeners = 4;
 let session = null;
+let joinedShare = null;
+let joining = false;
 let changingSession = false;
 let choosing = false;
 let discovery = null;
@@ -148,10 +150,13 @@ function selectDiscoveryAdapter(adapter) {
   return discoveryStart;
 }
 
-async function nativeShare(address) {
-  if (!session) await beginShare(address,true);
+function hosting(address) {
+  return Boolean(session && !session.closing && session.adapter.address === address);
+}
+
+function nativeShare(address) {
+  if (!hosting(address)) throw new RequestError(409,"分享已结束");
   const active = session;
-  if (!active || active.adapter.address !== address || active.closing) throw new RequestError(409,"请结束当前网络的分享后重试");
   return {
     url:active.url,
     valid:() => active.server.listening,
@@ -161,6 +166,159 @@ async function nativeShare(address) {
       socket.once("close",() => active.securePeers.delete(port));
     },
   };
+}
+
+function openJoinedShare(url, peer, transport) {
+  if (session || joinedShare || changingSession) throw new RequestError(409,"请先结束当前分享或连接");
+  joinedShare = {url,peer,transport,path:"/j/"+randomBytes(24).toString("hex"),requests:new Set()};
+}
+
+function leaveJoinedShare() {
+  const share = joinedShare;
+  joinedShare = null;
+  for (const request of share?.requests || []) request.destroy();
+}
+
+const forwardedRequestHeaders = ["content-type","content-length","range","x-file-offset"];
+const forwardedResponseHeaders = ["content-type","content-length","content-range","content-disposition","accept-ranges"];
+
+function requestJoinedShare(share, operation, method, supplied, onResponse, socket) {
+  const headers = {host:share.url.host,connection:"close"};
+  for (const name of forwardedRequestHeaders) if (supplied[name] !== undefined) headers[name] = supplied[name];
+  const request = http.request({
+    hostname:share.url.hostname,port:share.url.port,path:share.url.pathname+"/api"+operation,method,headers,
+    ...(socket ? {createConnection:() => socket} : {agent:false,localAddress:share.localAddress}),
+  },onResponse);
+  share.requests.add(request);
+  request.once("close",() => share.requests.delete(request));
+  request.setTimeout(25000,() => request.destroy());
+  return request;
+}
+
+async function connectByAddress(address, network) {
+  if (session || joinedShare || changingSession || joining || discovery?.pair) throw new RequestError(409,"请先结束当前分享或连接");
+  let url;
+  try { url = new URL(address); } catch {}
+  const adapter = interfaces().find(item => item.address === network) || preferredInterface();
+  if (!url || url.protocol !== "http:" || url.username || url.password || url.search || url.hash ||
+      !url.port || !/^\/s\/[a-f0-9]{48}$/.test(url.pathname) ||
+      !privateIPv4(url.hostname) || !adapter || !localSubnet(url.hostname,adapter)) {
+    throw new RequestError(400,"请输入当前局域网内的分享地址");
+  }
+  joining = true;
+  try {
+    const share = {url,localAddress:adapter.address,requests:new Set()};
+    await new Promise((resolve,reject) => {
+      const invalid = () => reject(new RequestError(502,"无法加入分享，请确认对方仍在分享"));
+      const request = requestJoinedShare(share,"/state","GET",{},response => {
+        if (response.statusCode !== 200 || !/^application\/json\b/.test(response.headers["content-type"] || "")) {
+          response.destroy(); return invalid();
+        }
+        let body = "";
+        response.setEncoding("utf8");
+        response.on("data",chunk => { body += chunk; if (body.length > 131072) { response.destroy(); invalid(); } });
+        response.once("error",invalid);
+        response.once("end",() => {
+          try { if (JSON.parse(body).active === true) return resolve(); } catch {}
+          invalid();
+        });
+      });
+      request.setTimeout(5000,() => request.destroy());
+      request.once("error",invalid);
+      request.once("close",invalid);
+      request.end();
+    });
+    openJoinedShare(url,{ip:url.hostname});
+    joinedShare.localAddress = adapter.address;
+  } finally { joining = false; }
+}
+
+async function joinedRequest(share, req, res, route) {
+  if (route === share.path && serveAsset(req,res,"/")) return;
+  const operation = route.slice(share.path.length+4);
+  const method = req.method;
+  if (!route.startsWith(share.path+"/api/") || !(
+    ((method === "GET" || method === "POST") && operation === "/messages") ||
+    (method === "GET" && operation === "/state") ||
+    (method === "POST" && operation === "/upload") ||
+    (method === "PUT" && /^\/upload\/[a-f0-9]{32}$/.test(operation)) ||
+    (["GET","HEAD"].includes(method) && /^\/download\/[a-f0-9]{32}$/.test(operation))
+  )) throw new RequestError(404,"找不到文件或操作");
+  let socket;
+  try { socket = await share.transport?.(); }
+  catch { throw new RequestError(502,"暂时连不上分享设备"); }
+  if (joinedShare !== share || res.destroyed) {
+    socket?.destroy();
+    throw new RequestError(410,"已断开连接");
+  }
+  await new Promise((resolve,reject) => {
+    const fail = () => reject(new RequestError(502,"暂时连不上分享设备"));
+    const upstream = requestJoinedShare(share,operation+req.url.slice(route.length),method,req.headers,response => {
+      const contentType = response.headers["content-type"] || "";
+      const file = response.statusCode < 300 && operation.startsWith("/download/");
+      if (response.statusCode >= 300 && response.statusCode < 400 || !file && !/^application\/json\b/.test(contentType)) {
+        response.destroy(); return fail();
+      }
+      for (const name of forwardedResponseHeaders) {
+        if (response.headers[name] !== undefined) res.setHeader(name,response.headers[name]);
+      }
+      if (file) {
+        res.setHeader("Content-Type","application/octet-stream");
+        if (!/^attachment\b/i.test(res.getHeader("Content-Disposition") || "")) res.setHeader("Content-Disposition","attachment");
+      }
+      res.statusCode = response.statusCode;
+      pipeline(response,res).then(resolve,fail);
+    },socket);
+    res.once("close",() => upstream.destroy());
+    upstream.on("error",fail);
+    req.on("error",() => upstream.destroy());
+    req.pipe(upstream);
+  });
+}
+
+async function receiveJoinedFile(id, fields, res) {
+  const share = joinedShare;
+  if (!share) throw new RequestError(410,"已断开连接");
+  const {size, name} = fields || {};
+  if (!Number.isSafeInteger(size) || size < 0 || typeof name !== "string") throw new RequestError(400,"文件信息不正确");
+  share.receiving ??= new Set();
+  if (share.receiving.has(id)) throw new RequestError(409,"文件正在接收");
+  share.receiving.add(id);
+  let temporary, socket, upstream;
+  const cancel = () => upstream?.destroy();
+  res.once("close",cancel);
+  try {
+    const directory = inbox();
+    await fsp.mkdir(directory,{recursive:true});
+    temporary = await fsp.mkdtemp(path.join(directory,".未完成-"));
+    const file = {filename:path.join(temporary,id),name:safeName(name),receiveDirectory:directory};
+    socket = await share.transport?.();
+    if (joinedShare !== share || res.destroyed) throw new RequestError(410,"已断开连接");
+    await new Promise((resolve,reject) => {
+      upstream = requestJoinedShare(share,"/download/"+id,"GET",{},response => {
+        if (response.statusCode !== 200 || Number(response.headers["content-length"]) !== size ||
+          !/^attachment\b/i.test(response.headers["content-disposition"] || "")) {
+          response.destroy();
+          return reject(new RequestError(409,"对方文件已更改或无法下载"));
+        }
+        pipeline(response,fs.createWriteStream(file.filename,{flags:"wx"})).then(resolve,reject);
+      },socket);
+      upstream.once("error",reject);
+      upstream.end();
+    });
+    if ((await fsp.stat(file.filename)).size !== size) throw new RequestError(502,"文件接收不完整");
+    if (joinedShare !== share || res.destroyed) throw new RequestError(410,"已断开连接");
+    await storeCompleted(file);
+    return {name:file.name};
+  } catch (error) {
+    if (error instanceof RequestError) throw error;
+    throw new RequestError(502,"接收未完成，请重试");
+  } finally {
+    res.off("close",cancel);
+    socket?.destroy();
+    share.receiving.delete(id);
+    if (temporary) await fsp.rm(temporary,{recursive:true,force:true}).catch(() => {});
+  }
 }
 
 function json(res, status, data) {
@@ -270,6 +428,7 @@ function state(active, admin) {
     linked: Boolean(active && Date.now() - active.lastSeen < 10500),
     url: admin ? active?.publicUrl || active?.url : undefined,
     shareId: admin ? active?.key : undefined,
+    guestPath: admin ? joinedShare?.path : undefined,
     qrAvailable: admin ? Boolean(active && (!active.secure || active.publicUrl)) : undefined,
     hostIp: !admin && active ? active.adapter.address : undefined,
     files: files.map(fileView),
@@ -367,7 +526,7 @@ function stillActive(active) {
 
 async function beginShare(address, secure = false) {
   if (updating) throw new RequestError(409, "正在安装更新，请稍候");
-  if (session || changingSession) throw new RequestError(409, "已有分享开启");
+  if (session || changingSession || joinedShare || joining || discovery?.pair) throw new RequestError(409, "请先结束当前分享或连接");
   const adapter = interfaces().find(item => item.address === address);
   if (!adapter) throw new RequestError(400, "请选择可用的局域网地址");
   changingSession = true;
@@ -415,6 +574,7 @@ async function endShare() {
   changingSession = true;
   active.closing = true;
   session = null;
+  discovery?.endHosting();
   active.server.closeAllConnections();
   active.qrServer?.closeAllConnections();
   active.ended = Promise.allSettled([...active.pending]).then(() => {
@@ -509,7 +669,7 @@ async function checkUpdate() {
 
 async function installUpdate(expected) {
   if (!desktopWindow) throw new RequestError(409, "请在 Windows 应用窗口中安装更新");
-  if (session || changingSession) throw new RequestError(409, "请先结束分享再更新");
+  if (session || changingSession || joinedShare || joining || discovery?.pair) throw new RequestError(409, "请先结束分享或连接再更新");
   if (updating) throw new RequestError(409, "正在下载更新");
   updating = true;
   let temporary;
@@ -664,7 +824,7 @@ async function decideIncoming(active, id, accepted) {
   } finally { file.busy = false; }
 }
 
-async function storeCompleted(active, file) {
+async function storeCompleted(file) {
   if (file.kind === "stage") {
     const stat = await fsp.stat(file.filename);
     file.mtime = stat.mtimeMs;
@@ -732,7 +892,7 @@ async function acceptChunk(active, file, req) {
       await fd.close();
     }
     file.offset = offset + bytes.length;
-    if (file.offset === file.size) await storeCompleted(active, file);
+    if (file.offset === file.size) await storeCompleted(file);
     file.lastChunk = Date.now();
     stored = true;
     return fileView(file);
@@ -809,14 +969,20 @@ async function api(active, admin, route, req, res) {
     if (!discovery) throw new RequestError(503,"自动发现暂不可用");
     const fields = method === "POST" ? await readJson(req) : {};
     if (route === "/discovery/network" && method === "POST") {
-      if (session) throw new RequestError(409,"请先结束分享");
+      if (session || joinedShare || joining || discovery.pair) throw new RequestError(409,"请先结束当前分享或连接");
       const adapter = interfaces().find(item => item.address === fields.address);
       if (!adapter) throw new RequestError(400,"请选择可用网络");
       await selectDiscoveryAdapter(adapter);
     } else if (route === "/discovery/mode" && method === "POST") {
-      discovery.setMode(fields.mode);
+      if (!session) throw new RequestError(409,"请先开启分享");
+      if (typeof fields.enabled !== "boolean") throw new RequestError(400,"无效操作");
+      if (fields.enabled && !discovery.snapshot().ready) throw new RequestError(503,"自动发现暂不可用");
+      discovery.makeDiscoverable(fields.enabled);
+    } else if (route === "/discovery/trusted-visibility" && method === "POST") {
+      if (typeof fields.enabled !== "boolean") throw new RequestError(400,"无效操作");
+      discovery.setTrustedDiscovery(fields.enabled);
     } else if (route === "/discovery/connect" && method === "POST") {
-      if (discovery.pair) throw new RequestError(409,"正在连接其他设备");
+      if (session || joinedShare || joining || changingSession || discovery.pair) throw new RequestError(409,"请先结束当前分享或连接");
       if (!discovery.devices.has(fields.id)) throw new RequestError(404,"设备已离线");
       discoveryError = "";
       void discovery.outgoing(fields.id).catch(() => {discoveryError = "连接未完成，请重新连接";});
@@ -852,9 +1018,21 @@ async function api(active, admin, route, req, res) {
     if (!admin && active && !active.closing) recordDevice(active, req);
     return json(res, 200, state(active, admin));
   }
+  if (admin && route === "/join/address" && method === "POST") {
+    const fields = await readJson(req);
+    await connectByAddress(fields?.address,fields?.network);
+    return json(res,200,state(null,true));
+  }
+  if (admin && route === "/join/leave" && method === "POST") {
+    leaveJoinedShare();
+    return json(res,200,state(null,true));
+  }
+  const receiveGuestFile = admin && method === "POST" && /^\/join\/receive\/([a-f0-9]{32})$/.exec(route);
+  if (receiveGuestFile) return json(res,200,await receiveJoinedFile(receiveGuestFile[1],await readJson(req),res));
   if (admin && route === "/start" && method === "POST") {
-    await beginShare((await readJson(req))?.address);
-    void selectDiscoveryAdapter(session.adapter);
+    await beginShare((await readJson(req))?.address,true);
+    await selectDiscoveryAdapter(session.adapter);
+    discovery?.tick();
     return json(res, 200, state(session, true));
   }
   if (admin && route === "/qr-enable" && method === "POST") {
@@ -946,7 +1124,9 @@ async function lanRequest(active, req, res) {
 async function main() {
   if (!process.env.LAN_SHARE_DISCOVERY_DISABLED) {
     try {
-      discovery = new Discovery(settingsDirectory,() => settings.nickname || "我的电脑",nativeShare);
+      discovery = new Discovery(settingsDirectory,() => settings.nickname || "我的电脑",{
+        hosting,openHost:nativeShare,openClient:openJoinedShare,
+      });
       void selectDiscoveryAdapter(preferredInterface());
     } catch (error) { console.error("自动发现初始化失败",error.message); }
   }
@@ -954,6 +1134,8 @@ async function main() {
     if (req.headers.host !== `127.0.0.1:${control.address().port}`) throw new RequestError(403, "此页面仅供本机管理");
     const route = req.url.split("?")[0];
     if (serveAsset(req, res, route)) return;
+    const guest = joinedShare;
+    if (guest && (route === guest.path || route.startsWith(guest.path+"/api/"))) return joinedRequest(guest,req,res,route);
     if (!route.startsWith("/api/") || req.headers.authorization !== "Bearer " + adminKey) {
       throw new RequestError(403, "无法访问管理页面");
     }
@@ -968,6 +1150,7 @@ async function main() {
     control.close();
     control.closeAllConnections();
     discovery?.close();
+    leaveJoinedShare();
     try { await endShare(); }
     finally { process.exit(0); }
   }

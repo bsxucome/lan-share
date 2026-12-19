@@ -57,7 +57,7 @@ final class PeerDiscovery implements AutoCloseable {
         boolean available(String kind,boolean initiator);
         boolean hosting();
         Share openHost(NetworkInfo network) throws Exception;
-        void openedClient(Link link);
+        void openedClient(Link link) throws Exception;
     }
     interface Associate { void connected(int port, String id, String ip); }
     interface Valid { boolean active(); }
@@ -162,13 +162,26 @@ final class PeerDiscovery implements AutoCloseable {
         for(Device d:seen.values())if(!trusted.containsKey(d.id)&&!blocked.containsKey(d.id))b.put(d.json(true));
         for(Device d:blocked.values())c.put(d.json(false));
         Pair p=pair;
-        return object("mode",mode,"until",until,"ready",server!=null&&udp!=null,"error",error,"trusted",a,"others",b,"blocked",c,
+        return object("mode",publicNow()?"public":mode,"visibility",mode,"until",until,"ready",server!=null&&udp!=null,"error",error,"trusted",a,"others",b,"blocked",c,
+                "connecting",p==null?"":p.peer.id,
                 "pairing",p==null||p.code==null||p.automatic?JSONObject.NULL:object("id",p.id,"peer",p.peer.name,"ip",p.peer.ip,"kind",p.peer.kind,"code",p.code,"until",p.until,"confirmed",p.confirmed,"trust",p.remember));
     }
-    synchronized void setMode(String value){
-        if(!Arrays.asList("trusted","public","hidden").contains(value))return;
-        mode=value;until="public".equals(value)?System.currentTimeMillis()+300000:0;
+    synchronized void makeDiscoverable(boolean value){
+        until=value&&host.hosting()?System.currentTimeMillis()+300000:0;
+        refresh();
+    }
+    synchronized void setTrustedDiscovery(boolean value){
+        mode=value?"trusted":"hidden";
         saveLists();
+        refresh();
+    }
+    synchronized void endHosting(){
+        until=0;
+        if(pair!=null&&!pair.initiator)closeSocket(pair.socket);
+        refresh();
+    }
+    private boolean publicNow(){return System.currentTimeMillis()<until;}
+    void refresh(){
         scheduler.execute(()->{try{tick();}catch(Exception ignored){}});
     }
     void foreground(boolean value){foreground=value;}
@@ -225,18 +238,19 @@ final class PeerDiscovery implements AutoCloseable {
         final String visibility;
         long now=System.currentTimeMillis();
         synchronized(this){
-            if("public".equals(mode)&&now>=until){mode="trusted";until=0;}
+            if(until!=0&&now>=until)until=0;
             Iterator<Device> iterator=seen.values().iterator();while(iterator.hasNext())if(now-iterator.next().lastSeen>11000)iterator.remove();
             peers=new ArrayList<>(trusted.values());visibility=mode;
         }
-        if(!foreground||"hidden".equals(visibility)||udp==null)return;
+        if(!foreground||!host.hosting()||udp==null)return;
         String name=PhoneShareServer.nickname(app);if(name.isEmpty())name=android.os.Build.MODEL;
         byte[] payload=bytes(object("id",identity.id,"name",name,"kind","phone","port",server.getLocalPort(),"time",now,"cert",identity.encoded));
-        if("public".equals(visibility))send(object("v",1,"type","public","payload",encode(payload),"signature",encode(identity.sign(payload))));
+        if(publicNow())send(object("v",2,"type","public","payload",encode(payload),"signature",encode(identity.sign(payload))));
+        if("hidden".equals(visibility))return;
         for(Device d:peers)try{
             byte[] nonce=randomBytes(12);Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE,new SecretKeySpec(identity.shared(d.cert),"AES"),new GCMParameterSpec(128,nonce));
-            send(object("v",1,"type","private","from",identity.id,"to",d.id,"nonce",encode(nonce),"body",encode(cipher.doFinal(payload))));
+            send(object("v",2,"type","private","from",identity.id,"to",d.id,"nonce",encode(nonce),"body",encode(cipher.doFinal(payload))));
         }catch(Exception ignored){}
     }
     private void send(JSONObject packet)throws Exception{
@@ -249,7 +263,7 @@ final class PeerDiscovery implements AutoCloseable {
             DatagramPacket datagram=new DatagramPacket(buffer,buffer.length);socket.receive(datagram);
             if(datagram.getLength()>6000||!info.local(datagram.getAddress()))continue;
             JSONObject packet=new JSONObject(new String(buffer,0,datagram.getLength(),StandardCharsets.UTF_8));
-            if(packet.optInt("v")!=1)continue;
+            if(packet.optInt("v")!=2)continue;
             byte[] payload;String type=packet.optString("type");
             if("private".equals(type)){
                 if(!identity.id.equals(packet.optString("to")))continue;
@@ -324,12 +338,12 @@ final class PeerDiscovery implements AutoCloseable {
             Device peer=authenticate(socket,"设备","phone",0);
             JSONObject first=readFrame(socket);String operation=first.optString("op");
             if("data".equals(operation)){tunnel(socket,peer.id,first.optString("grant"));return;}
-            if(!"pair".equals(operation))return;
+            if(!"pair".equals(operation)||first.optInt("flow")!=2)return;
             String id=first.getString("id"),name=first.getString("name"),kind=first.getString("kind");
             int port=first.getInt("port");
             if(!hex(id)||!hex(first.getString("commit"))||name.length()>80||port<1||port>65535||!Arrays.asList("phone","computer").contains(kind))return;
             synchronized(this){
-                if(!foreground||!host.available(kind,false)||pair!=null||"hidden".equals(mode)||(!"public".equals(mode)&&!trusted.containsKey(peer.id)))return;
+                if(!foreground||!host.available(kind,false)||pair!=null||(!publicNow()&&("hidden".equals(mode)||!trusted.containsKey(peer.id))))return;
                 long now=System.currentTimeMillis();Long last=requests.get(peer.ip);
                 if(last!=null&&now-last<2500)return;
                 if(requests.size()>256)requests.clear();requests.put(peer.ip,now);
@@ -344,13 +358,12 @@ final class PeerDiscovery implements AutoCloseable {
         boolean trustedPeer; synchronized(this){trustedPeer=trusted.containsKey(peer.id);}
         if(current.initiator){
             String name=PhoneShareServer.nickname(app);if(name.isEmpty())name=android.os.Build.MODEL;
-            writeFrame(socket,object("op","pair","id",id,"commit",commit(id,nonce),"trusted",trustedPeer,
-                    "name",name,"kind","phone","port",server.getLocalPort(),"hosting",host.hosting()));
+            writeFrame(socket,object("op","pair","flow",2,"id",id,"commit",commit(id,nonce),"trusted",trustedPeer,
+                    "name",name,"kind","phone","port",server.getLocalPort()));
             first=readFrame(socket);
-            if(!"challenge".equals(first.optString("op"))||!id.equals(first.optString("id"))||!hex(first.getString("commit")))throw new IOException("连接验证无效");
+            if(!"challenge".equals(first.optString("op"))||first.optInt("flow")!=2||!id.equals(first.optString("id"))||!hex(first.getString("commit")))throw new IOException("连接验证无效");
             writeFrame(socket,object("op","reveal","nonce",nonce));
-        }else writeFrame(socket,object("op","challenge","id",id,"commit",commit(id,nonce),"trusted",trustedPeer,"port",server.getLocalPort(),"hosting",host.hosting()));
-        if("phone".equals(peer.kind)&&host.hosting()&&first.optBoolean("hosting"))throw new IOException("请先结束其中一端的分享");
+        }else writeFrame(socket,object("op","challenge","flow",2,"id",id,"commit",commit(id,nonce),"trusted",trustedPeer,"port",server.getLocalPort()));
         JSONObject reveal=readFrame(socket);String remoteNonce=reveal.getString("nonce");
         if(!"reveal".equals(reveal.optString("op"))||!hex(remoteNonce)||!commit(id,remoteNonce).equals(first.getString("commit")))throw new IOException("连接验证无效");
         if(!current.initiator)writeFrame(socket,object("op","reveal","nonce",nonce));
@@ -359,22 +372,24 @@ final class PeerDiscovery implements AutoCloseable {
         if(!"confirm".equals(readFrame(socket).optString("op")))throw new IOException("对方取消连接");
         while(!current.confirmed&&System.currentTimeMillis()<current.until&&!socket.isClosed())Thread.sleep(100);
         if(!current.confirmed||socket.isClosed())throw new IOException("连接验证已超时");
-        if(current.remember)synchronized(this){trusted.put(peer.id,peer);saveLists();}
-        boolean hostHere="phone".equals(peer.kind)&&(host.hosting()||!current.initiator&&!first.optBoolean("hosting"));
-        if(hostHere){
+        if(!current.initiator){
             Share share=host.openHost(network);
             String grant=random();grants.put(grant,new Grant(peer.id,share));
-            writeFrame(socket,object("op","share","grant",grant,"url",share.url));
-            readFrame(socket);
+            try {
+                writeFrame(socket,object("op","share","grant",grant,"url",share.url));
+                if(!"ack".equals(readFrame(socket).optString("op")))throw new IOException("连接未完成");
+            } catch(Exception error) { grants.remove(grant);throw error; }
         }else{
             JSONObject share=readFrame(socket);String grant=share.getString("grant"),url=share.getString("url");
             URL endpoint=new URL(url);
             if(!"share".equals(share.optString("op"))||!hex(grant)||
-                    !"http".equals(endpoint.getProtocol())||!endpoint.getPath().matches("/s/[a-f0-9]{48}")||
+                    !"http".equals(endpoint.getProtocol())||!"127.0.0.1".equals(endpoint.getHost())||
+                    endpoint.getUserInfo()!=null||endpoint.getQuery()!=null||endpoint.getRef()!=null||!endpoint.getPath().matches("/s/[a-f0-9]{48}")||
                     endpoint.getPort()<1||endpoint.getPort()>65535)throw new IOException("分享地址无效");
             host.openedClient(new Link(this,peer,grant,url));
             writeFrame(socket,object("op","ack"));
         }
+        if(current.remember)synchronized(this){trusted.put(peer.id,peer);saveLists();}
     }
     synchronized void confirm(String id,boolean remember)throws IOException{
         Pair p=pair;

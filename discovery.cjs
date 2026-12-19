@@ -72,11 +72,11 @@ function codeFor(id,first,second,one,two) {
   return String(hash.readUInt32BE(0)%1000000).padStart(6,"0");
 }
 
-function frame(socket,value) {
+function frame(socket,value,done) {
   const body = json(value);
   const header = Buffer.alloc(4);
   header.writeUInt32BE(body.length);
-  socket.write(Buffer.concat([header,body]));
+  socket.write(Buffer.concat([header,body]),done);
 }
 
 function readBytes(socket,length) {
@@ -113,10 +113,9 @@ function broadcastAddress(adapter) {
 }
 
 class Discovery {
-  constructor(directory, name, hostShare, onChange) {
+  constructor(directory, name, roles) {
     this.name = name;
-    this.hostShare = hostShare;
-    this.onChange = onChange;
+    this.roles = roles;
     this.identity = makeIdentity(directory);
     this.file = path.join(directory,"device-trust.json");
     this.trust = new Map();
@@ -202,17 +201,25 @@ class Discovery {
   }
   close() { clearInterval(this.timer); this.stopNetwork(); }
 
-  setMode(mode) {
-    if (!["trusted","public","hidden"].includes(mode)) throw Error("无效的设备可见性");
-    this.mode = mode;
-    this.until = mode === "public" ? Date.now()+300000 : 0;
+  makeDiscoverable(enabled) {
+    this.until = enabled ? Date.now()+300000 : 0;
+    this.tick();
+  }
+  setTrustedDiscovery(enabled) {
+    this.mode = enabled ? "trusted" : "hidden";
     this.saveLists();
     this.tick();
+  }
+  publicNow() { return Date.now() < this.until; }
+
+  endHosting() {
+    this.until = 0;
+    if (this.pair && !this.pair.initiator) this.pair.socket.destroy();
   }
   snapshot() {
     const devices = [...this.devices.values()].filter(device => !this.blocked.has(device.id));
     return {
-      mode:this.mode, until:this.until, ready:Boolean(this.tlsServer && this.udp),
+      mode:this.publicNow() ? "public" : this.mode, visibility:this.mode, until:this.until, ready:Boolean(this.tlsServer && this.udp),
       trusted:[...this.trust.values()].map(item => ({id:item.id,name:item.name,kind:item.kind,ip:item.ip,online:false,...devices.find(d => d.id === item.id)}))
         .map(({cert,lastSeen,port,...item}) => item),
       others:devices.filter(item => !this.trust.has(item.id)).map(({cert,lastSeen,port,...item}) => item),
@@ -224,20 +231,22 @@ class Discovery {
   }
   tick() {
     const now = Date.now();
-    if (this.mode === "public" && now >= this.until) { this.mode = "trusted"; this.until = 0; }
+    if (this.until && now >= this.until) this.until = 0;
     for (const [id,record] of this.devices) if (now-record.lastSeen > 11000) this.devices.delete(id);
     for (const [id,when] of this.requests) if (now-when > 120000) this.requests.delete(id);
-    if (!this.udp || this.mode === "hidden" || !this.tlsServer?.listening) return;
+    for (const [id,grant] of this.grants) if (!grant.valid()) this.grants.delete(id);
+    if (!this.udp || !this.tlsServer?.listening || !this.roles.hosting(this.adapter.address)) return;
     const value = {id:this.identity.id,name:this.name() || "我的电脑",kind:"computer",port:this.tlsServer.address().port,time:now,cert:base64(this.identity.certificate.raw)};
     const payload = json(value);
     const send = packet => {try {this.udp.send(json(packet),port,broadcastAddress(this.adapter));} catch {}};
-    if (this.mode === "public") send({v:1,type:"public",payload:base64(payload),signature:base64(crypto.sign("sha256",payload,this.identity.key))});
+    if (this.publicNow()) send({v:2,type:"public",payload:base64(payload),signature:base64(crypto.sign("sha256",payload,this.identity.key))});
+    if (this.mode === "hidden") return;
     for (const [id,peer] of this.trust) {
       try {
         const nonce = crypto.randomBytes(12);
         const cipher = crypto.createCipheriv("aes-256-gcm",sharedKey(this.identity,from64(peer.cert)),nonce);
         const encrypted = Buffer.concat([cipher.update(payload),cipher.final(),cipher.getAuthTag()]);
-        send({v:1,type:"private",from:this.identity.id,to:id,nonce:base64(nonce),body:base64(encrypted)});
+        send({v:2,type:"private",from:this.identity.id,to:id,nonce:base64(nonce),body:base64(encrypted)});
       } catch {}
     }
   }
@@ -245,7 +254,7 @@ class Discovery {
     if (bytes.length > 6000 || !this.adapter || !localSubnet(remote.address,this.adapter)) return;
     try {
       const packet = JSON.parse(bytes.toString("utf8"));
-      if (packet.v !== 1) return;
+      if (packet.v !== 2) return;
       let payload;
       if (packet.type === "private") {
         if (packet.to !== this.identity.id || this.blocked.has(packet.from)) return;
@@ -281,20 +290,42 @@ class Discovery {
     socket.peerId = id;
     return {id,cert:base64(cert.raw),ip};
   }
+  connect(peer) {
+    const socket = tls.connect({host:peer.ip,port:peer.port,key:this.identity.key.export({type:"pkcs8",format:"pem"}),
+      localAddress:this.adapter.address,cert:this.identity.certificate.toString(),rejectUnauthorized:false,minVersion:"TLSv1.2"});
+    socket.on("error",() => {});
+    this.sockets.add(socket); socket.once("close",() => this.sockets.delete(socket));
+    return socket;
+  }
+  async authenticate(socket, peer) {
+    socket.setTimeout(6000,() => socket.destroy());
+    await new Promise((resolve,reject) => {
+      socket.once("secureConnect",resolve);
+      socket.once("error",reject);
+      socket.once("close",() => reject(Error("连接失败")));
+    });
+    if (this.peer(socket).id !== peer.id) throw Error("设备身份已变化");
+  }
+  async openTransport(peer,grant) {
+    const socket = this.connect(peer);
+    try {
+      await this.authenticate(socket,peer);
+      frame(socket,{op:"data",grant});
+      if ((await readFrame(socket)).op !== "ready") throw Error("分享未获授权");
+      socket.setTimeout(0);
+      return socket;
+    } catch (error) { socket.destroy(); throw error; }
+  }
   async outgoing(id) {
     if (this.pair) throw Error("正在连接其他设备");
     const peer = this.devices.get(id);
-    if (!peer || peer.kind !== "phone" || this.blocked.has(id)) throw Error("设备不在线或暂不支持此连接");
-    const socket = tls.connect({host:peer.ip,port:peer.port,key:this.identity.key.export({type:"pkcs8",format:"pem"}),
-      cert:this.identity.certificate.toString(),rejectUnauthorized:false,minVersion:"TLSv1.2"});
-    socket.on("error",() => {});
-    this.sockets.add(socket); socket.once("close",() => this.sockets.delete(socket));
+    if (!peer || this.blocked.has(id)) throw Error("设备不在线");
+    const socket = this.connect(peer);
     const pair = {id:random(),socket,peer,initiator:true,until:Date.now()+timeout,confirmed:false,remember:false};
     this.pair = pair;
     try {
-      socket.setTimeout(70000,() => socket.destroy());
-      await new Promise((resolve,reject) => { socket.once("secureConnect",resolve); socket.once("error",reject); socket.once("close",() => reject(Error("连接失败"))); });
-      if (this.peer(socket).id !== id) throw Error("设备身份已变化");
+      await this.authenticate(socket,peer);
+      socket.setTimeout(70000);
       await this.pairing(pair);
     } finally {
       socket.destroy();
@@ -306,9 +337,9 @@ class Discovery {
     const peer = this.peer(socket);
     const first = await readFrame(socket);
     if (first.op === "data") return this.tunnel(socket,peer.id,first.grant);
-    if (first.op !== "pair" || this.pair || this.mode === "hidden" ||
-        (this.mode !== "public" && !this.trust.has(peer.id)) || !hex(first.id) || !hex(first.commit) ||
-        first.kind !== "phone" || typeof first.name !== "string" || first.name.length > 80) throw Error("连接请求不允许");
+    if (first.op !== "pair" || first.flow !== 2 || this.pair || !this.roles.hosting(this.adapter.address) ||
+        (!this.publicNow() && (this.mode === "hidden" || !this.trust.has(peer.id))) || !hex(first.id) || !hex(first.commit) ||
+        !["phone","computer"].includes(first.kind) || typeof first.name !== "string" || first.name.length > 80) throw Error("连接请求不允许");
     const last = this.requests.get(peer.ip) || 0;
     if (Date.now()-last < 2500) throw Error("请求过于频繁");
     this.requests.set(peer.ip,Date.now());
@@ -322,12 +353,12 @@ class Discovery {
     const nonce = random();
     const trusted = this.trust.has(peer.id);
     if (initiator) {
-      frame(socket,{op:"pair",id,commit:commit(id,nonce),trusted,name:this.name() || "我的电脑",kind:"computer",port:this.tlsServer.address().port});
+      frame(socket,{op:"pair",flow:2,id,commit:commit(id,nonce),trusted,name:this.name() || "我的电脑",kind:"computer",port:this.tlsServer.address().port});
       first = await readFrame(socket);
-      if (first.op !== "challenge" || first.id !== id || !hex(first.commit)) throw Error("连接验证无效");
+      if (first.op !== "challenge" || first.flow !== 2 || first.id !== id || !hex(first.commit)) throw Error("连接验证无效");
       frame(socket,{op:"reveal",nonce});
     } else {
-      frame(socket,{op:"challenge",id,commit:commit(id,nonce),trusted,port:this.tlsServer.address().port});
+      frame(socket,{op:"challenge",flow:2,id,commit:commit(id,nonce),trusted,port:this.tlsServer.address().port});
     }
     const reveal = await readFrame(socket);
     if (reveal.op !== "reveal" || !hex(reveal.nonce) || commit(id,reveal.nonce) !== first.commit) throw Error("连接验证无效");
@@ -339,12 +370,21 @@ class Discovery {
     if (remote.op !== "confirm") throw Error("对方取消连接");
     while (!pair.confirmed && Date.now()<pair.until && !socket.destroyed) await delay(100);
     if (!pair.confirmed || socket.destroyed) throw Error("连接验证已超时");
+    if (initiator) {
+      const share = await readFrame(socket);
+      if (share.op !== "share" || !hex(share.grant) || !/^http:\/\/127\.0\.0\.1:\d{1,5}\/s\/[a-f0-9]{48}$/.test(share.url)) throw Error("分享地址无效");
+      this.roles.openClient(new URL(share.url),peer,() => this.openTransport(peer,share.grant));
+      await new Promise((resolve,reject) => frame(socket,{op:"ack"},error => error ? reject(error) : resolve()));
+    } else {
+      const share = this.roles.openHost(this.adapter.address);
+      const grant = random();
+      this.grants.set(grant,{peer:peer.id,...share});
+      try {
+        frame(socket,{op:"share",grant,url:share.url});
+        if ((await readFrame(socket)).op !== "ack") throw Error("连接未完成");
+      } catch (error) { this.grants.delete(grant); throw error; }
+    }
     if (pair.remember) { this.trust.set(peer.id,peer); this.saveLists(); }
-    const share = await this.hostShare(this.adapter.address);
-    const grant = random();
-    this.grants.set(grant,{peer:peer.id,url:share.url,valid:share.valid,identify:share.identify});
-    frame(socket,{op:"share",grant,url:share.url});
-    await readFrame(socket);
   }
   confirm(id,remember) {
     const pair = this.pair;
@@ -374,4 +414,4 @@ class Discovery {
   }
 }
 
-module.exports = {Discovery,makeIdentity,codeFor,commit,sharedKey};
+module.exports = {Discovery,makeIdentity,codeFor,commit,sharedKey,localSubnet};

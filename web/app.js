@@ -85,7 +85,6 @@
   let qrOpen = null;
   let joinOptionsOpen = false;
   let discoveryGuideOpen = false;
-  let devicesOpen = false;
   let choosingNative = false;
   let uploadsRunning = 0;
   let tab = "receive";
@@ -378,7 +377,6 @@
     const key = state.active ? (mobile ? prefix : state.shareId || state.url) : "";
     if (key === textSession) return;
     textSession = key;
-    devicesOpen = false;
     messageList = [];
     messageDraft = "";
     messageAttempt = null;
@@ -478,8 +476,9 @@
   }
 
   function deviceList(devices) {
-    return `<section class="connected-devices" id="connected-devices" aria-label="已连接设备"${devicesOpen ? "" : " hidden"}>
-      ${devices.length ? devices.map(device => `<div class="connected-device"><span class="tile">${icon(device.kind === "computer" ? "monitor" : "phone")}</span><div><strong>${safe(device.name)}</strong><span class="device-details">${safe(deviceKinds[device.kind] || "浏览器")} · ${safe(device.ip)}</span></div></div>`).join("") : '<p class="device-list-empty">暂无连接设备</p>'}</section>`;
+    if (!devices.length) return '<p class="device-list-empty">暂无设备加入</p>';
+    return `<ul class="connected-devices">
+      ${devices.map(device => `<li class="connected-device" title="${safe(device.ip)}">${tile(device.kind === "computer" ? "monitor" : "phone")}<div><strong>${safe(device.name)}</strong><span class="device-details">${safe(deviceKinds[device.kind] || "浏览器")}</span></div></li>`).join("")}</ul>`;
   }
 
   function receiveModeDescription(mode) {
@@ -767,23 +766,26 @@
       const devices = current.devices || [];
       panel = `<div class="workspace">
         <aside class="workspace-side" aria-label="连接与文件传输">
-          <div class="pair">
-            <button type="button" class="device-line device-count" data-action="devices" data-value="" aria-expanded="${devicesOpen}" aria-controls="connected-devices">${tile("phone")}<span class="device-count-info"><strong>${devices.length} 台设备</strong>
-              <span class="device-status${devices.length ? " linked" : ""}">${devices.length ? "已连接" : "待扫码"}</span></span>${icon("chevron")}</button>
-            <div class="pair-tools">${current.discovery?.ready ? button("附近设备直连","discovery-prompt",{type:"pair-toggle"}) : ""}
-            ${button("连接码","qr",{type:"pair-toggle",glyph:"code",expanded})}</div>
-          </div>
-          ${deviceList(devices)}
-          <section class="send-card" aria-labelledby="transfer-heading">
-            <h2 id="transfer-heading">文件传输</h2>
-            <div class="drop">
-              <span class="drop-label">${icon("upload")}拖入文件</span>
+          <section class="sidebar-card connection-card" aria-labelledby="connected-heading">
+            <div class="device-heading">
+              <h2 id="connected-heading">已加入分享的设备</h2>
+              <span class="device-status${devices.length ? " linked" : ""}">${devices.length} 台在线</span>
+            </div>
+            ${deviceList(devices)}
+            <div class="pair-tools">
+              ${button("连接码","qr",{type:"pair-toggle",glyph:"code",expanded})}
+              ${current.discovery?.ready ? button("附近设备直连","discovery-prompt",{type:"pair-toggle",glyph:"wifi"}) : ""}
+            </div>
+            <div class="qr-box" id="qr-box"${expanded ? "" : " hidden"}>
+              ${expanded ? qr(url) + button("连接地址","address",{type:"pair-address quiet",glyph:"copy"}) : ""}
+            </div>
+          </section>
+          <section class="sidebar-card send-card" aria-label="发送文件">
+            <div class="drop drop-target">
+              <p class="drop-label">${tile("upload")}<span>拖放文件到这里</span></p>
               ${button(choosingNative ? "正在选择…" : "发送文件","choose",{type:"primary",disabled:choosingNative})}
             </div>
           </section>
-          <div class="qr-box" id="qr-box"${expanded ? "" : " hidden"}>
-            ${expanded ? qr(url) + button("连接地址","address",{type:"pair-address quiet",glyph:"copy"}) : ""}
-          </div>
         </aside>
         <section class="transfer-board" aria-label="传输记录与消息">
           <div class="workspace-tabs"><div class="tabs" role="group" aria-label="桌面端功能">
@@ -888,7 +890,7 @@
   }
 
   function render() {
-    const next = JSON.stringify([receivedState, terminal, sessionEnded, guestLeft, networkDown, current.active, current.linked, current.url, current.peer, current.hostName, current.devices, devicesOpen,
+    const next = JSON.stringify([receivedState, terminal, sessionEnded, guestLeft, networkDown, current.active, current.linked, current.url, current.peer, current.hostName, current.devices,
       current.addresses, current.canUpdate, availableUpdate?.latest, qrOpen, tab, choosingNative, [...downloadClicks.keys()], [...nativeSentFiles], [...desktopReceived],
       current.messageCount, messageList.map(message => message.id), unreadMessages, messageSending, messageNickname,
       current.discovery, current.nickname, current.qrAvailable, joinOptionsOpen, discoveryGuideOpen, joiningPage, joinSearching, joinAddressOpen, joinAddressError, joinAddressSending,
@@ -1412,12 +1414,16 @@
       case "qr":
         if(current.qrAvailable===false)return dialogView("连接码分享","<p>开启后，持有连接码的浏览器设备可加入当前分享。浏览器连接采用原有 HTTP 传输。</p>",button("取消","close")+button("显示连接码","qr-enable",{type:"primary"}));
         qrOpen = !qrOpen;
-        return render();
+        render();
+        if (qrOpen) host.querySelector("#qr-box")?.scrollIntoView({block:"nearest"});
+        return;
       case "qr-enable":
-        current=await api("/qr-enable","POST",{});qrOpen=true;dialog.close();return render();
-      case "devices":
-        devicesOpen = !devicesOpen;
-        return render();
+        current = await api("/qr-enable","POST",{});
+        qrOpen = true;
+        dialog.close();
+        render();
+        host.querySelector("#qr-box")?.scrollIntoView({block:"nearest"});
+        return;
       case "address":
         return dialogView("连接地址",`<p>手机和电脑需在同一局域网。</p><input id="copy-address" aria-label="连接地址" value="${safe(current.url)}" readonly>`,
           button("关闭","close") + button("复制","copy",{type:"primary",glyph:"copy"}));

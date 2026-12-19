@@ -1,5 +1,6 @@
 (() => {
   const host = document.getElementById("app");
+  const settingsPage = document.getElementById("settings-page");
   const picker = document.getElementById("file-picker");
   const dialog = document.getElementById("modal");
   const notice = document.getElementById("notice");
@@ -24,6 +25,9 @@
     ethernet:'<rect x="4" y="5" width="16" height="12" rx="2"/><path d="M8 5v4m4-4v4m4-4v4M12 17v4m-4 0h8"/>',
     chevron:'<path d="m9 6 6 6-6 6"/>',
     down:'<path d="m6 9 6 6 6-6"/>',
+    back:'<path d="m12 5-7 7 7 7m-7-7h14"/>',
+    exchange:'<path d="M4 8h16m-4-4 4 4-4 4M20 16H4m4-4-4 4 4 4"/>',
+    info:'<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9h.01"/>',
     wifi:'<path d="M3 8a15 15 0 0 1 18 0M6 12a10 10 0 0 1 12 0m-9 4a5 5 0 0 1 6 0m-3 4h.01"/>',
     send:'<path d="M4 12 20 4l-5 16-4-7-7-1zm7 1 9-9"/>',
     x:'<path d="m6 6 12 12M18 6 6 18"/>',
@@ -83,6 +87,13 @@
   let dragDepth = 0;
   let availableUpdate = null;
   let checkingUpdate = false;
+  let settingsCategory = "transfer";
+  let settingsData = null;
+  let settingsSaving = false;
+  let settingsFeedbackTime;
+  let settingsNetworkExpanded = false;
+  let homeScroll = 0;
+  let homeMessageScroll = 0;
   let textSession = "";
   let messageList = [];
   let messageDraft = "";
@@ -241,6 +252,11 @@
     return /^Wi-Fi(?: \d+)?$/.test(name) ? "wifi" : "ethernet";
   }
 
+  function sortedNetworks() {
+    return current.addresses.map(entry => ({...entry, name:networkName(entry.label)}))
+      .sort((a,b) => Number(networkGlyph(b.name) === "wifi") - Number(networkGlyph(a.name) === "wifi"));
+  }
+
   function syncNetworkPicker(selector) {
     const selected = selector?.selectedOptions[0];
     if (!selected) return;
@@ -307,7 +323,7 @@
     const {messages} = await api("/messages?client=" + messageClient);
     if (!current.active || key !== textSession || !Array.isArray(messages)) return;
     const known = new Set(messageList.map(message => message.id));
-    if ((tab !== "messages" || document.hidden) && messages.some(message => !message.own && !known.has(message.id))) unreadMessages = true;
+    if ((tab !== "messages" || document.hidden || !settingsPage.hidden) && messages.some(message => !message.own && !known.has(message.id))) unreadMessages = true;
     messageList = messages;
   }
 
@@ -379,12 +395,150 @@
       ${devices.length ? devices.map(device => `<div class="connected-device"><span class="tile">${icon(device.kind === "computer" ? "monitor" : "phone")}</span><div><strong>${safe(device.name)}</strong><span class="device-details">${safe(deviceKinds[device.kind] || "浏览器")} · ${safe(device.ip)}</span></div></div>`).join("") : '<p class="device-list-empty">暂无连接设备</p>'}</section>`;
   }
 
+  function receiveModeDescription(mode) {
+    return mode === "manual" ? "收到文件请求后，选择接收或拒绝" : "收到文件后自动保存到接收目录";
+  }
+
+  function renderSettings() {
+    const categories = [
+      ["transfer","文件传输","exchange"],
+      ["devices","设备与连接","devices"],
+      ["updates","关于与更新","info"],
+    ];
+    const selected = categories.find(category => category[0] === settingsCategory);
+    const navigation = categories.map(([key,label,glyph]) => `<button type="button" class="settings-nav" data-action="settings-category" data-value="${key}"${key === settingsCategory ? ' aria-current="page"' : ""}>${icon(glyph)}${label}</button>`).join("");
+    let content;
+    if (settingsCategory === "transfer") {
+      const inbox = settingsData.inbox || current.inbox || "";
+      content = `<p class="settings-group-title">接收文件</p><div class="settings-rows">
+        <div class="settings-row"><div class="settings-row-main"><h3>接收方式</h3><p id="receive-mode-description">${receiveModeDescription(settingsData.receiveMode)}</p></div>
+          <div class="settings-segment" role="group" aria-label="接收方式">
+            ${button("自动接收","settings-receive",{value:"auto",pressed:settingsData.receiveMode === "auto",disabled:settingsSaving})}
+            ${button("手动接收","settings-receive",{value:"manual",pressed:settingsData.receiveMode === "manual",disabled:settingsSaving})}
+          </div></div>
+        <div class="settings-row"><div class="settings-row-main"><h3>接收目录</h3><p class="settings-path" title="${safe(inbox)}">${safe(inbox || "下载\\局域网分享")}</p></div>
+          ${button("打开","settings-folder",{glyph:"folder"})}</div>
+        </div>`;
+    } else if (settingsCategory === "devices") {
+      content = `<p class="settings-group-title">本机设备</p><div class="settings-rows">
+        <div class="settings-row"><div class="settings-row-main"><h3>设备昵称</h3><p>其他设备在消息中看到的名称</p></div>
+          <div class="settings-actions"><input class="settings-input" id="settings-nickname" aria-label="设备昵称" maxlength="24" value="${safe(settingsData.nickname ?? messageNickname)}" placeholder="我的电脑"${settingsSaving ? " disabled" : ""}>
+          ${button("保存","settings-nickname",{disabled:settingsSaving})}</div></div>
+        <div class="settings-row"><div class="settings-row-main"><h3>当前网络</h3><p id="settings-network-summary"></p></div>
+          <button type="button" data-action="settings-network" aria-expanded="${settingsNetworkExpanded}" aria-controls="settings-network-details">${settingsNetworkExpanded ? "收起详情" : "查看详情"}</button></div>
+        <div class="settings-network-details" id="settings-network-details"${settingsNetworkExpanded ? "" : " hidden"}></div></div>`;
+    } else {
+      content = `<p class="settings-group-title">软件版本</p><div class="settings-rows">
+        <div class="settings-row"><div class="settings-row-main"><h3>当前版本</h3><p class="settings-version">v${safe(current.version || "")}</p></div>
+          ${button("检查更新","update",{glyph:"update"})}</div></div>`;
+    }
+    settingsPage.innerHTML = `<header class="chrome"><div class="chrome-inner settings-header">
+      <div class="settings-header-start">${button("返回","settings-back",{type:"settings-back",glyph:"back",iconOnly:true})}<h1>设置</h1></div>
+      <div class="settings-brand"><img src="/icon.svg" width="24" height="24" alt="">局域网分享</div></div></header>
+      <div class="body settings-layout"><nav class="settings-sidebar" aria-label="设置分类">${navigation}</nav>
+      <section class="settings-content" aria-labelledby="settings-heading"><h2 id="settings-heading">${selected[1]}</h2>${content}
+      <div class="settings-feedback" role="status" aria-live="polite"></div></section></div>`;
+    syncSettingsNetwork();
+  }
+
+  function syncSettingsNetwork() {
+    const summary = settingsPage.querySelector("#settings-network-summary");
+    if (!summary || settingsPage.hidden) return;
+    const networks = sortedNetworks();
+    const selectedAddress = current.active && current.url ? new URL(current.url).hostname : host.querySelector("#adapter")?.value || networks[0]?.address;
+    const network = networks.find(entry => entry.address === selectedAddress);
+    summary.textContent = network ? `${network.name} · ${network.address}` : selectedAddress || "暂无可用局域网";
+    const details = settingsPage.querySelector("#settings-network-details");
+    if (!settingsNetworkExpanded) return;
+    const content = networks.length ? networks.map(entry => `<div class="settings-network-item"><span class="tile">${icon(networkGlyph(entry.name))}</span>
+      <div><strong>${safe(entry.name)}</strong><span>${safe(entry.address)}</span></div>
+      ${entry.address === selectedAddress ? `<span class="settings-network-selected">${current.active ? "使用中" : "已选"}</span>` : ""}</div>`).join("") : '<p class="settings-network-empty">暂无可用局域网</p>';
+    if (details.innerHTML !== content) details.innerHTML = content;
+  }
+
+  function settingsFeedback(message, error = false) {
+    if (settingsPage.hidden) return;
+    const feedback = settingsPage.querySelector(".settings-feedback");
+    feedback.classList.toggle("settings-error",error);
+    feedback.innerHTML = message ? `${error ? "" : icon("check")}<span>${safe(message)}</span>` : "";
+    clearTimeout(settingsFeedbackTime);
+    if (message && !error) settingsFeedbackTime = setTimeout(() => { feedback.innerHTML = ""; },2500);
+  }
+
+  function applySettings(data) {
+    settingsData = data;
+    current.receiveMode = data.receiveMode;
+    current.nickname = data.nickname;
+    if (typeof data.nickname === "string") messageNickname = data.nickname;
+  }
+
+  function syncSettingsControls() {
+    for (const control of settingsPage.querySelectorAll('[data-action="settings-receive"]')) {
+      control.disabled = settingsSaving;
+      control.setAttribute("aria-pressed",String(control.dataset.value === settingsData.receiveMode));
+    }
+    const description = settingsPage.querySelector("#receive-mode-description");
+    if (description) description.textContent = receiveModeDescription(settingsData.receiveMode);
+    const nickname = settingsPage.querySelector("#settings-nickname");
+    if (nickname) nickname.disabled = settingsSaving;
+    const save = settingsPage.querySelector('[data-action="settings-nickname"]');
+    if (save) save.disabled = settingsSaving;
+  }
+
+  async function savePageSettings(changes) {
+    if (settingsSaving) return;
+    const category = settingsCategory;
+    settingsSaving = true;
+    settingsFeedback("");
+    syncSettingsControls();
+    try {
+      applySettings(await api("/settings","POST",changes));
+      const nickname = settingsPage.querySelector("#settings-nickname");
+      if (nickname && Object.hasOwn(changes,"nickname")) nickname.value = settingsData.nickname ?? "";
+      if (category === settingsCategory && !settingsPage.hidden) settingsFeedback("设置已保存");
+      render();
+    } catch (error) {
+      if (category === settingsCategory && !settingsPage.hidden) settingsFeedback(error.message,true);
+    } finally {
+      settingsSaving = false;
+      syncSettingsControls();
+    }
+  }
+
+  async function openSettings() {
+    applySettings(await api("/settings"));
+    settingsCategory = "transfer";
+    settingsNetworkExpanded = false;
+    homeScroll = window.scrollY;
+    homeMessageScroll = host.querySelector(".message-list")?.scrollTop || 0;
+    clearTimeout(noticeTime);
+    notice.hidden = true;
+    host.hidden = true;
+    settingsPage.hidden = false;
+    renderSettings();
+    window.scrollTo(0,0);
+    settingsPage.querySelector('[data-action="settings-back"]').focus({preventScroll:true});
+  }
+
+  function closeSettings() {
+    clearTimeout(settingsFeedbackTime);
+    settingsPage.hidden = true;
+    settingsPage.replaceChildren();
+    host.hidden = false;
+    if (tab === "messages") unreadMessages = false;
+    render();
+    resizeMessageEditor(host.querySelector("#message-text"));
+    const list = host.querySelector(".message-list");
+    if (list) list.scrollTop = homeMessageScroll;
+    window.scrollTo(0,homeScroll);
+    host.querySelector('[data-action="settings"]')?.focus({preventScroll:true});
+  }
+
   function desktopView() {
     const {active, linked, url, addresses, files} = current;
     let panel;
     if (!active) {
-      const networks = addresses.map(entry => ({...entry, name:networkName(entry.label)}))
-        .sort((a,b) => Number(networkGlyph(b.name) === "wifi") - Number(networkGlyph(a.name) === "wifi"));
+      const networks = sortedNetworks();
       const options = networks.map(entry => `<option value="${safe(entry.address)}" data-name="${safe(entry.name)}">${safe(entry.name)} · ${safe(entry.address)}</option>`).join("");
       panel = `<section class="intro" aria-labelledby="start-heading">
         <div class="intro-heading">${tile("devices")}<div><h2 id="start-heading">连接设备</h2><p>开启分享后，其他设备扫码加入</p></div></div>
@@ -520,7 +674,7 @@
       current.messageCount, messageList.map(message => message.id), unreadMessages, messageSending, messageNickname,
       current.files.map(({offset, ...file}) => file), [...jobByKey.values()].map(job => job.id)]);
     if (next !== signature) {
-      const focused = document.activeElement;
+      const focused = host.contains(document.activeElement) ? document.activeElement : null;
       const messageInput = focused?.id === "message-text" ? [focused.selectionStart,focused.selectionEnd] : null;
       const oldMessages = host.querySelector(".message-list");
       const oldScroll = oldMessages?.scrollTop || 0;
@@ -557,7 +711,7 @@
       }
       if (selector) {
         syncNetworkPicker(selector);
-        if (focused === address) selector.focus({preventScroll:true});
+        if (address && focused === address) selector.focus({preventScroll:true});
       }
       if (key && host.querySelector(`[data-action="${key}"][data-value="${value}"]`)) {
         host.querySelector(`[data-action="${key}"][data-value="${value}"]`).focus({preventScroll:true});
@@ -582,6 +736,7 @@
       const next = await api(route);
       if (current.linked !== next.linked || current.url !== next.url) qrOpen = null;
       current = next;
+      if (!mobile && !settingsSaving && typeof next.nickname === "string") messageNickname = next.nickname;
       receivedState = true;
       networkDown = false;
       syncMessageSession(next);
@@ -613,6 +768,7 @@
         jobByKey.clear();
       }
       render();
+      if (!settingsPage.hidden) syncSettingsNetwork();
       if (mobile && terminal) document.getElementById("session-message-title").focus();
     }
   }
@@ -725,10 +881,10 @@
       const release = await api("/update/check");
       availableUpdate = release.url ? release : null;
       render();
-      if (!manual && (!availableUpdate || dialog.open || current.active)) return;
+      if (!manual && (!availableUpdate || dialog.open || current.active || !settingsPage.hidden)) return;
       if (manual && !dialog.open) return;
       if (availableUpdate) dialogView("发现新版本", `<p>v${safe(release.current)} → v${safe(release.latest)} · ${sizeText(release.size)}</p>${current.active ? "<p>请结束分享后更新。</p>" : ""}`,
-        button("稍后","close") + button("立即更新","install-update",{type:"primary",disabled:current.active}));
+        button("稍后","close") + button("立即更新","install-update",{type:"primary",disabled:current.active || !current.canUpdate}));
       else dialogView("已是最新版本", `<p>v${safe(release.current)}</p>`, button("关闭","close"));
     } catch (error) {
       if (manual && dialog.open) dialogView("检查更新", `<p>${safe(error.message)}</p>`, button("关闭","close"));
@@ -749,33 +905,39 @@
 
   async function handle(action, value) {
     switch (action) {
-      case "settings": {
-        const {receiveMode} = await api("/settings");
-        return dialogView("设置", `<fieldset class="receive-settings"><legend>接收方式</legend>
-          <label class="receive-option"><span><strong>自动接收</strong><small>直接接收新文件</small></span><input type="radio" name="receive-mode" value="auto"${receiveMode === "auto" ? " checked" : ""}></label>
-          <label class="receive-option"><span><strong>手动接收</strong><small>收到请求后，可选择接收或拒绝</small></span><input type="radio" name="receive-mode" value="manual"${receiveMode === "manual" ? " checked" : ""}></label>
-        </fieldset>`, '<span class="settings-feedback" role="status"></span>' + button("关闭","close") + button("保存","save-settings",{type:"primary"}));
-      }
-      case "save-settings": {
-        const fields = dialog.querySelector(".receive-settings");
-        const feedback = dialog.querySelector(".settings-feedback");
-        const selected = fields?.querySelector('input[name="receive-mode"]:checked');
-        if (!selected) return;
-        feedback.textContent = "";
-        feedback.classList.remove("settings-error");
-        fields.disabled = true;
+      case "settings":
+        return openSettings();
+      case "settings-back":
+        return closeSettings();
+      case "settings-category":
+        if (!["transfer","devices","updates"].includes(value) || settingsCategory === value) return;
+        clearTimeout(settingsFeedbackTime);
+        settingsCategory = value;
+        settingsNetworkExpanded = false;
+        renderSettings();
+        settingsPage.querySelector('[aria-current="page"]').focus({preventScroll:true});
+        return;
+      case "settings-receive":
+        if (settingsData.receiveMode !== value) return savePageSettings({receiveMode:value});
+        return;
+      case "settings-nickname":
+        return savePageSettings({nickname:settingsPage.querySelector("#settings-nickname").value.trim()});
+      case "settings-folder": {
         try {
-          await api("/settings","POST",{receiveMode:selected.value});
-          if (dialog.open && dialog.contains(feedback)) feedback.textContent = "设置已保存";
+          await api("/folder","POST",{});
+          if (settingsCategory === "transfer") settingsFeedback("已打开接收目录");
         } catch (error) {
-          if (dialog.open && dialog.contains(feedback)) {
-            feedback.classList.add("settings-error");
-            feedback.textContent = error.message;
-          }
-        } finally {
-          fields.disabled = false;
+          if (settingsCategory === "transfer") settingsFeedback(error.message,true);
         }
         return;
+      }
+      case "settings-network": {
+        settingsNetworkExpanded = !settingsNetworkExpanded;
+        const toggle = settingsPage.querySelector('[data-action="settings-network"]');
+        toggle.textContent = settingsNetworkExpanded ? "收起详情" : "查看详情";
+        toggle.setAttribute("aria-expanded",String(settingsNetworkExpanded));
+        settingsPage.querySelector("#settings-network-details").hidden = !settingsNetworkExpanded;
+        return syncSettingsNetwork();
       }
       case "accept-incoming":
       case "reject-incoming":
@@ -874,6 +1036,7 @@
       case "save-nickname": {
         const name = dialog.querySelector("#message-nickname")?.value.trim() || "";
         if (/[\x00-\x1f\x7f-\x9f]/.test(name)) return showNotice("设备昵称不能包含控制字符");
+        if (!mobile) applySettings(await api("/settings","POST",{nickname:name}));
         messageNickname = name;
         try { localStorage.setItem("lan-share-nickname",name); } catch (error) {}
         dialog.close();
@@ -932,11 +1095,10 @@
       event.preventDefault(); void sendText();
     }
   });
-  dialog.addEventListener("change", event => {
-    if (event.target.name === "receive-mode") {
-      const feedback = dialog.querySelector(".settings-feedback");
-      feedback.textContent = "";
-      feedback.classList.remove("settings-error");
+  settingsPage.addEventListener("keydown", event => {
+    if (event.target.id === "settings-nickname" && event.key === "Enter" && !event.isComposing && !settingsSaving) {
+      event.preventDefault();
+      settingsPage.querySelector('[data-action="settings-nickname"]').click();
     }
   });
   picker.addEventListener("change", () => {
@@ -980,7 +1142,7 @@
   setInterval(() => { void poll(); }, 800);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
-      if (tab === "messages" && unreadMessages) { unreadMessages = false; render(); }
+      if (settingsPage.hidden && tab === "messages" && unreadMessages) { unreadMessages = false; render(); }
       void poll();
     }
   });

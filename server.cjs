@@ -22,7 +22,7 @@ let desktopWindowPid;
 const inbox = path.join(process.env.LAN_SHARE_INBOX || path.join(os.homedir(), "Downloads"), "局域网分享");
 const settingsDirectory = process.env.LAN_SHARE_SETTINGS_DIR || path.join(process.env.LOCALAPPDATA || os.homedir(), "LanShare");
 const settingsFile = path.join(settingsDirectory, "settings.json");
-let receiveMode = loadReceiveMode();
+let settings = loadSettings();
 const chunkSize = 4 * 1024 * 1024;
 const adminKey = randomBytes(32).toString("hex");
 const endedListeners = new Map();
@@ -51,29 +51,42 @@ class RequestError extends Error {
   }
 }
 
-function loadReceiveMode() {
+function loadSettings() {
   try {
-    const {receiveMode: mode} = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
-    return mode === "auto" ? "auto" : "manual";
+    const saved = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("无效的设置文件");
+    saved.receiveMode = saved.receiveMode === "auto" ? "auto" : "manual";
+    if (!validNickname(saved.nickname)) delete saved.nickname;
+    return saved;
   } catch (error) {
-    if (error.code === "ENOENT") return "auto";
-    console.error("接收设置读取失败", error.message);
-    return "manual";
+    if (error.code === "ENOENT") return {receiveMode: "auto"};
+    console.error("设置读取失败", error.message);
+    return {receiveMode: "manual"};
   }
 }
 
-function saveReceiveMode(mode) {
-  if (!["auto", "manual"].includes(mode)) throw new RequestError(400, "无效的接收方式");
+function settingsView() {
+  return {receiveMode: settings.receiveMode, nickname: settings.nickname ?? null, inbox};
+}
+
+function saveSettings(changes) {
+  if (!changes || typeof changes !== "object" || Array.isArray(changes)) throw new RequestError(400, "无效的设置");
+  const fields = Object.keys(changes);
+  if (!fields.length || fields.some(field => field !== "receiveMode" && field !== "nickname")) throw new RequestError(400, "无效的设置项");
+  if (Object.hasOwn(changes,"receiveMode") && !["auto", "manual"].includes(changes.receiveMode)) throw new RequestError(400, "无效的接收方式");
+  if (Object.hasOwn(changes,"nickname") && !validNickname(changes.nickname)) throw new RequestError(400, "设备昵称无效");
+  const next = {...settings, ...changes};
+  if (typeof next.nickname === "string") next.nickname = next.nickname.trim();
   fs.mkdirSync(settingsDirectory, {recursive: true});
   const temporary = settingsFile + "." + randomBytes(8).toString("hex") + ".tmp";
   try {
-    fs.writeFileSync(temporary, JSON.stringify({receiveMode: mode}) + "\n", {flag: "wx"});
+    fs.writeFileSync(temporary, JSON.stringify(next) + "\n", {flag: "wx"});
     fs.renameSync(temporary, settingsFile);
-    receiveMode = mode;
+    settings = next;
   } finally {
     if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
   }
-  return {receiveMode};
+  return settingsView();
 }
 
 const ipv4 = address => address.split(".").reduce((result, octet) => (result << 8) | Number(octet), 0);
@@ -203,7 +216,8 @@ function state(active, admin) {
     addresses: admin ? interfaces() : undefined,
     version: admin ? appVersion : undefined,
     canUpdate: admin ? desktopWindow : undefined,
-    receiveMode: admin ? receiveMode : undefined,
+    receiveMode: admin ? settings.receiveMode : undefined,
+    nickname: admin ? settings.nickname ?? null : undefined,
   };
 }
 
@@ -274,7 +288,7 @@ async function sendMessage(active, req, admin, owner) {
     throw new RequestError(400, "设备昵称无效");
   }
   const sender = senderNumber(active, owner);
-  const name = deviceName(sender, nickname);
+  const name = deviceName(sender, admin ? settings.nickname ?? nickname : nickname);
   const message = {id: randomBytes(16).toString("hex"), owner, sender, name, text,
     ip: admin ? active.adapter.address : req.socket.remoteAddress.replace(/^::ffff:/, "")};
   active.messages.set(key, message);
@@ -514,7 +528,7 @@ async function reserveUpload(active, fields, kind) {
   if (existing) return existing;
   const file = newFile(kind, name, size);
   file.filename = path.join(active.temp, file.id);
-  if (kind === "in" && receiveMode === "manual") {
+  if (kind === "in" && settings.receiveMode === "manual") {
     file.status = "pending";
     active.uploads.set(uploadKey, file);
     active.files.set(file.id, file);
@@ -690,8 +704,8 @@ async function download(active, file, req, res) {
 
 async function api(active, admin, route, req, res) {
   const method = req.method;
-  if (admin && route === "/settings" && method === "GET") return json(res, 200, {receiveMode});
-  if (admin && route === "/settings" && method === "POST") return json(res, 200, saveReceiveMode((await readJson(req))?.receiveMode));
+  if (admin && route === "/settings" && method === "GET") return json(res, 200, settingsView());
+  if (admin && route === "/settings" && method === "POST") return json(res, 200, saveSettings(await readJson(req)));
   if (admin && route === "/update/check" && method === "GET") return json(res, 200, await checkUpdate());
   if (admin && route === "/update/install" && method === "POST") {
     const {version} = await readJson(req);

@@ -294,7 +294,7 @@
   }
 
   function messageTab() {
-    return button("消息" + (unreadMessages ? '<span class="message-unread" aria-label="有未读消息"></span>' : ""),
+    return button('<span class="message-tab-label">消息' + (unreadMessages ? '<span class="message-unread" role="img" aria-label="有未读消息"></span>' : "") + '</span>',
       "tab", {value:"messages",pressed:tab === "messages"});
   }
 
@@ -694,7 +694,7 @@
     } else if (!active) {
       panel = `<section class="flow-card home-flow" aria-labelledby="start-heading">
         ${tile("devices")}<h2 id="start-heading">局域网分享</h2>
-        <div class="home-flow-actions">${button("开启分享","start",{type:"primary",disabled:!addresses.length})}${button("加入分享","join")}</div>
+        <div class="home-flow-actions">${button("加入分享","join",{type:"primary"})}${button("开启分享","start",{disabled:!addresses.length})}</div>
         <p class="home-network-state">${addresses.length ? '<span class="flow-status">'+safe(sortedNetworks().find(entry => entry.address === current.discovery?.address)?.name || sortedNetworks()[0].name)+' 已连接</span>' : "未连接局域网"}</p>
       </section>`;
     } else if (waiting) {

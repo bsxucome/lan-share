@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Web.Script.Serialization;
@@ -54,6 +55,21 @@ internal static class ChooseFiles
             }
             if (args.Length == 2)
             {
+                if (args[0] == "--update-proxy")
+                {
+                    Uri target = new Uri(args[1], UriKind.Absolute);
+                    if (target.Scheme != Uri.UriSchemeHttps || target.UserInfo.Length != 0)
+                        throw new ArgumentException("Invalid update URL");
+                    Uri proxy = WebRequest.GetSystemWebProxy().GetProxy(target);
+                    if (proxy != null && !proxy.Equals(target))
+                    {
+                        if (proxy.Scheme != Uri.UriSchemeHttp && proxy.Scheme != Uri.UriSchemeHttps)
+                            throw new NotSupportedException("Unsupported Windows proxy protocol");
+                        using (var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)))
+                            output.WriteLine(proxy.AbsoluteUri);
+                    }
+                    return 0;
+                }
                 if (args[0] == "--folder")
                 {
                     if (!Directory.Exists(args[1])) throw new DirectoryNotFoundException(args[1]);

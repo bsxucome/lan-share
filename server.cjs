@@ -1,4 +1,5 @@
 const http = require("node:http");
+const https = require("node:https");
 const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs");
@@ -621,12 +622,12 @@ function retainEndedListener(server) {
   endedListeners.set(server, setTimeout(() => retireEndedListener(server), endedNoticeDuration).unref());
 }
 
-async function runWindowsHelper(args, timeout) {
+async function runWindowsHelper(args, timeout, signal) {
   const temporary = await fsp.mkdtemp(path.join(os.tmpdir(),"LanSharePicker-"));
   try {
     const picker = path.join(temporary,"LanSharePicker.exe");
     await fsp.writeFile(picker,Buffer.from(sea.getAsset("LanSharePicker.exe")),{flag:"wx"});
-    return await exec(picker,args,{windowsHide:false,maxBuffer:1024 * 1024,timeout});
+    return await exec(picker,args,{windowsHide:false,maxBuffer:1024 * 1024,timeout,signal});
   } finally {
     await fsp.rm(temporary,{recursive:true,force:true,maxRetries:2}).catch(() => {});
   }
@@ -668,14 +669,49 @@ function updateView() {
   return view;
 }
 
+function requestUpdateThroughProxy(url, proxy, {headers, signal}) {
+  const agent = new https.Agent({proxyEnv: {HTTPS_PROXY: proxy}});
+  return new Promise((resolve, reject) => {
+    const request = https.get(url, {agent, headers: {...headers, "Accept-Encoding": "identity"}, signal}, incoming => {
+      const {statusCode, headers: responseHeaders} = incoming;
+      incoming.once("close", () => agent.destroy());
+      const noBody = [204, 205, 304].includes(statusCode);
+      if (noBody) incoming.resume();
+      const response = new Response(noBody ? null : Readable.toWeb(incoming), {status: statusCode, headers: responseHeaders});
+      resolve(response);
+    });
+    request.once("error", error => { agent.destroy(); reject(error); });
+  });
+}
+
+async function fetchUpdate(url, options) {
+  if (process.platform !== "win32" || !sea.isSea()) return fetch(url, options);
+  let target = new URL(url);
+  for (let redirects = 0; redirects <= 5; redirects++) {
+    if (target.protocol !== "https:" || target.username || target.password) throw new Error("更新地址无效");
+    const {stdout} = await runWindowsHelper(["--update-proxy", target.href], 6000, options.signal);
+    const proxy = stdout.trim();
+    const response = proxy ? await requestUpdateThroughProxy(target, proxy, options)
+      : await fetch(target, {...options, redirect: "manual"});
+    const location = response.headers.get("location");
+    if (![301, 302, 303, 307, 308].includes(response.status) || !location) return response;
+    await response.body?.cancel().catch(() => {});
+    target = new URL(location, target);
+  }
+  throw new Error("更新下载重定向过多");
+}
+
 async function checkUpdate(signal) {
   try {
     const checkTimeout = AbortSignal.timeout(12000);
-    const response = await fetch(releaseApi + "/latest", {
+    const response = await fetchUpdate(releaseApi + "/latest", {
       headers: {Accept: "application/vnd.github+json", "User-Agent": "LanShare"},
       signal: signal ? AbortSignal.any([signal, checkTimeout]) : checkTimeout,
     });
-    if (!response.ok) throw new Error("GitHub " + response.status);
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error("GitHub " + response.status);
+    }
     const release = await response.json();
     const latest = String(release.tag_name).replace(/^v/, "");
     if (release.draft || release.prerelease || versions(latest) <= versions(appVersion)) return {current: appVersion, latest: appVersion};
@@ -686,7 +722,7 @@ async function checkUpdate(signal) {
     if (!asset) throw new Error("新版安装包或校验值尚未发布");
     return {current: appVersion, latest, name, url, assetId: asset.id, size: asset.size, digest: asset.digest.toLowerCase()};
   } catch (error) {
-    throw new RequestError(503, "无法检查更新，请确认网络连接后重试");
+    throw new RequestError(503, "无法检查更新，请检查网络或 Windows 系统代理后重试");
   }
 }
 
@@ -709,11 +745,11 @@ async function downloadUpdate(release, file, job) {
     };
     resetIdleTimer();
     try {
-      const response = await fetch(url, {
+      const response = await fetchUpdate(url, {
         headers: {Accept: "application/octet-stream", "User-Agent": "LanShare"},
         signal,
       });
-      if (!response.ok || !response.body || !response.url.startsWith("https://")) {
+      if (!response.ok || !response.body || (response.url && !response.url.startsWith("https://"))) {
         await response.body?.cancel().catch(() => {});
         throw new Error("GitHub HTTP " + response.status);
       }

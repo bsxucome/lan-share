@@ -391,9 +391,10 @@ public final class MainActivity extends Activity {
         title.setGravity(Gravity.CENTER);
         if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         appendSpace(content,title,16,-2);
-        Button start=homeControl(hosted==null?"开启分享":"返回分享",0,true,view->requestPhoneHost());
-        appendSpace(content,start,24,dp(51));
-        if(hosted==null)appendSpace(content,homeControl("加入分享",0,false,view->showJoin()),9,dp(51));
+        if (hosted == null) {
+            appendSpace(content,homeControl("加入分享",0,true,view->showJoin()),24,dp(51));
+            appendSpace(content,homeControl("开启分享",0,false,view->requestPhoneHost()),9,dp(51));
+        } else appendSpace(content,homeControl("返回分享",0,true,view->requestPhoneHost()),24,dp(51));
         homeNetworkLabel=text("",12,false);
         homeNetworkLabel.setTextColor(HOME_MUTED);
         homeNetworkLabel.setGravity(Gravity.CENTER);

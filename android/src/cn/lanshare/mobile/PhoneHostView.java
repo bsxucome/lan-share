@@ -74,6 +74,7 @@ final class PhoneHostView extends LinearLayout {
     private int observedMessages;
     private String messageDraft = "";
     private Button messageTab;
+    private View messageDot;
     private ScrollView messageScroll;
     private int largestHeight;
     private Button transfers;
@@ -587,6 +588,13 @@ final class PhoneHostView extends LinearLayout {
         addTab(tabs,"接收",!sending && !messaging,() -> { messaging = false; sending = false; showTransfers(); });
         addTab(tabs,"发送",sending && !messaging,() -> { messaging = false; sending = true; showTransfers(); });
         messageTab = addTab(tabs,"消息",messaging,() -> { messaging = true; unreadMessages = false; showTransfers(); });
+        FrameLayout messageTabFrame = (FrameLayout) messageTab.getParent();
+        messageDot = new View(getContext());
+        messageDot.setBackground(block(0xffe53945,3,false));
+        FrameLayout.LayoutParams dotSpace = new FrameLayout.LayoutParams(dp(6),dp(6),Gravity.TOP | Gravity.END);
+        dotSpace.topMargin = dp(9);
+        dotSpace.setMarginEnd(dp(9));
+        messageTabFrame.addView(messageDot,dotSpace);
         styleMessageTab();
         if (!sending && !messaging) {
             ImageView folder = new ImageView(getContext());
@@ -771,10 +779,7 @@ final class PhoneHostView extends LinearLayout {
 
     private void styleMessageTab() {
         if (messageTab == null) return;
-        GradientDrawable dot = block(ACCENT, 4, false);
-        dot.setBounds(0, 0, dp(6), dp(6));
-        messageTab.setCompoundDrawablePadding(dp(4));
-        messageTab.setCompoundDrawables(null, null, unreadMessages ? dot : null, null);
+        messageDot.setVisibility(unreadMessages ? VISIBLE : GONE);
         messageTab.setContentDescription(unreadMessages ? "消息，有未读消息" : "消息");
     }
 

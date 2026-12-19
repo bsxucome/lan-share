@@ -19,7 +19,7 @@ const headless = process.argv.includes("--headless");
 const launchBrowser = !headless && !process.argv.includes("--no-open");
 const desktopWindow = launchBrowser && process.platform === "win32" && sea.isSea();
 const appVersion = sea.isSea() ? JSON.parse(Buffer.from(sea.getAsset("package.json")).toString()).version : require("./package.json").version;
-const releaseApi = "https://api.github.com/repos/bsxucome/lan-share/releases/latest";
+const releaseApi = "https://api.github.com/repos/bsxucome/lan-share/releases";
 const releaseBase = "https://github.com/bsxucome/lan-share/releases/download/";
 let updating = false;
 let closeDesktopWindow;
@@ -651,7 +651,7 @@ function versions(value) {
 
 async function checkUpdate() {
   try {
-    const response = await fetch(releaseApi, {headers: {Accept: "application/vnd.github+json", "User-Agent": "LanShare"}, signal: AbortSignal.timeout(12000)});
+    const response = await fetch(releaseApi + "/latest", {headers: {Accept: "application/vnd.github+json", "User-Agent": "LanShare"}, signal: AbortSignal.timeout(12000)});
     if (!response.ok) throw new Error("GitHub " + response.status);
     const release = await response.json();
     const latest = String(release.tag_name).replace(/^v/, "");
@@ -661,10 +661,50 @@ async function checkUpdate() {
     const asset = release.assets.find(item => item.name === name && item.browser_download_url === url &&
       /^sha256:[0-9a-f]{64}$/i.test(item.digest) && Number.isSafeInteger(item.size) && item.size > 0 && item.size <= 150 * 1024 ** 2);
     if (!asset) throw new Error("新版安装包或校验值尚未发布");
-    return {current: appVersion, latest, name, url, size: asset.size, digest: asset.digest.toLowerCase()};
+    return {current: appVersion, latest, name, url, assetId: asset.id, size: asset.size, digest: asset.digest.toLowerCase()};
   } catch (error) {
     throw new RequestError(503, "无法检查更新，请确认网络连接后重试");
   }
+}
+
+async function downloadUpdate(release, file) {
+  const sources = [release.url];
+  if (Number.isSafeInteger(release.assetId) && release.assetId > 0) {
+    sources.push(`${releaseApi}/assets/${release.assetId}`);
+  }
+  let verificationError;
+  for (const url of sources) {
+    try {
+      const response = await fetch(url, {
+        headers: {Accept: "application/octet-stream", "User-Agent": "LanShare"},
+        signal: AbortSignal.timeout(180000),
+      });
+      if (!response.ok || !response.body || !response.url.startsWith("https://")) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error("GitHub HTTP " + response.status);
+      }
+      const hash = createHash("sha256");
+      let size = 0;
+      await pipeline(response.body, async function* (source) {
+        for await (const chunk of source) {
+          size += chunk.length;
+          if (size > release.size) throw new RequestError(502, "安装包大小与发布信息不符");
+          hash.update(chunk);
+          yield chunk;
+        }
+      }, fs.createWriteStream(file, {flags: "wx"}));
+      if (size !== release.size) throw new RequestError(502, "安装包下载不完整");
+      if ("sha256:" + hash.digest("hex") !== release.digest) throw new RequestError(502, "安装包校验失败");
+      return;
+    } catch (error) {
+      if (["open", "write", "close"].includes(error.syscall)) throw error;
+      if (error instanceof RequestError) verificationError = error;
+      console.error("更新下载失败", new URL(url).hostname, error.cause?.code || error.code || error.message);
+      await fsp.rm(file, {force: true});
+    }
+  }
+  if (verificationError) throw verificationError;
+  throw new RequestError(503, "无法从 GitHub 下载安装包，请稍后重试");
 }
 
 async function installUpdate(expected) {
@@ -674,26 +714,16 @@ async function installUpdate(expected) {
   updating = true;
   let temporary;
   let launched = false;
+  let failureMessage = "无法在 Windows 临时目录保存安装包，请检查磁盘空间和目录权限";
   try {
     const release = await checkUpdate();
     if (!release.url || release.latest !== expected) throw new RequestError(409, "版本已变化，请重新检查更新");
     temporary = await fsp.mkdtemp(path.join(os.tmpdir(), "LanShareUpdate-"));
     const file = path.join(temporary, release.name);
-    const response = await fetch(release.url, {signal: AbortSignal.timeout(180000)});
-    if (!response.ok || !response.url.startsWith("https://")) throw new Error("下载安装包失败");
-    const hash = createHash("sha256");
-    let size = 0;
-    await pipeline(response.body, async function* (source) {
-      for await (const chunk of source) {
-        size += chunk.length;
-        if (size > release.size) throw new Error("安装包大小不匹配");
-        hash.update(chunk);
-        yield chunk;
-      }
-    }, fs.createWriteStream(file, {flags: "wx"}));
-    if (size !== release.size || "sha256:" + hash.digest("hex") !== release.digest) throw new Error("校验失败");
+    await downloadUpdate(release, file);
     const helper = path.join(temporary, "LanSharePicker.exe");
     await fsp.writeFile(helper, Buffer.from(sea.getAsset("LanSharePicker.exe")), {flag: "wx"});
+    failureMessage = "无法启动 Windows 更新助手，请重试或手动运行新版安装包";
     await new Promise((resolve, reject) => {
       const child = spawn(helper, ["--update", String(process.pid), file, release.latest, process.execPath], {detached: true, stdio: "ignore", windowsHide: true});
       child.once("error", reject);
@@ -702,7 +732,8 @@ async function installUpdate(expected) {
     launched = true;
   } catch (error) {
     if (error instanceof RequestError) throw error;
-    throw new RequestError(503, "更新下载或校验失败，请重试");
+    console.error("更新准备失败", error.code || error.message);
+    throw new RequestError(503, failureMessage);
   } finally {
     if (!launched) {
       if (temporary) await fsp.rm(temporary, {recursive: true, force: true}).catch(() => {});

@@ -159,7 +159,7 @@
         timeout = setTimeout(() => {
           if (controller) controller.abort();
           reject(new Error("连接超时"));
-        }, route === "/pick" || route === "/settings/directory" ? 900000 : route === "/update/install" ? 240000 : 18000);
+        }, route === "/pick" || route === "/settings/directory" ? 900000 : route === "/update/install" ? 390000 : 18000);
       });
       const request = fetch(prefix + "/api" + route, {method,headers,body:payload,cache:"no-store",
         signal:controller ? controller.signal : undefined});

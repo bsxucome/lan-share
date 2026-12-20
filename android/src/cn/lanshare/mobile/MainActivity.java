@@ -19,6 +19,7 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Shader;
+import android.graphics.SweepGradient;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Drawable;
@@ -168,8 +169,11 @@ public final class MainActivity extends Activity {
     };
     private Button manageTrusted, manageBlocked;
     private LinearLayout joinRoot, joinRows, managerRows, managerRoot;
+    private FrameLayout joinBody;
     private Button joinScan, joinAddressButton;
+    private static final long JOIN_SEARCH_MILLIS = 3800;
     private long joinSearchUntil;
+    private final Runnable joinSearchFinished = this::updateDiscovery;
     private EditText managerSearch;
     private String listSignature="", managerSignature="", managerTab="trusted", shownPair="";
     private PhoneSheet verifySheet;
@@ -452,16 +456,13 @@ public final class MainActivity extends Activity {
         addHomeDivider(root);
 
         ScrollView scroll = new ScrollView(this);
-        LinearLayout body = column();
-        body.setBackgroundColor(Color.TRANSPARENT);
-        body.setPadding(dp(14), dp(19), dp(14), dp(16));
+        scroll.setFillViewport(true);
+        joinBody = new FrameLayout(this);
         joinRows = column();
-        joinRows.setBackground(background(Color.WHITE, 16));
-        joinRows.setElevation(dp(2));
-        joinRows.setPadding(dp(15), dp(15), dp(15), dp(15));
+        joinRows.setBackgroundColor(Color.TRANSPARENT);
         joinRows.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        body.addView(joinRows, new LinearLayout.LayoutParams(-1, -2));
-        scroll.addView(body, new ScrollView.LayoutParams(-1, -2));
+        joinBody.addView(joinRows, new FrameLayout.LayoutParams(-1, -2));
+        scroll.addView(joinBody, new ScrollView.LayoutParams(-1, -2));
         root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
 
         addHomeDivider(root);
@@ -478,9 +479,15 @@ public final class MainActivity extends Activity {
         root.addView(actions, new LinearLayout.LayoutParams(-1, -2));
 
         listSignature = "";
-        joinSearchUntil = SystemClock.uptimeMillis() + 3800;
         joinRoot = root;
         setContentView(root);
+        startJoinSearch();
+    }
+
+    private void startJoinSearch() {
+        joinSearchUntil = SystemClock.uptimeMillis() + JOIN_SEARCH_MILLIS;
+        discoveryHandler.removeCallbacks(joinSearchFinished);
+        discoveryHandler.postAtTime(joinSearchFinished, joinSearchUntil);
         updateDiscovery();
     }
 
@@ -549,14 +556,22 @@ public final class MainActivity extends Activity {
                 if (device != null && device.optBoolean("online")) hosts.put(device);
             }
         }
-        String signature = hosts.toString() + connecting + error + (hosts.length() == 0 && searching);
+        boolean hasHosts = hosts.length() > 0;
+        String signature = hosts.toString() + "|" + connecting + "|" + error + "|" + unavailable + "|" + (!hasHosts && searching);
         if (signature.equals(listSignature)) return;
         listSignature = signature;
         joinScan.setEnabled(connecting.isEmpty());
         joinAddressButton.setEnabled(connecting.isEmpty());
         joinRows.removeAllViews();
-        if (hosts.length() == 0) {
-            showJoinHint(searching, unavailable);
+        joinBody.setPadding(dp(14), dp(19), dp(14), dp(hasHosts ? 16 : 85));
+        FrameLayout.LayoutParams rowsLayout = (FrameLayout.LayoutParams) joinRows.getLayoutParams();
+        rowsLayout.gravity = hasHosts ? Gravity.TOP : Gravity.CENTER;
+        joinRows.setLayoutParams(rowsLayout);
+        joinRows.setPadding(dp(hasHosts ? 15 : 6), dp(hasHosts ? 15 : 0), dp(hasHosts ? 15 : 6), dp(hasHosts ? 15 : 0));
+        joinRows.setBackground(hasHosts ? background(Color.WHITE, 16) : null);
+        joinRows.setElevation(hasHosts ? dp(2) : 0);
+        if (!hasHosts) {
+            showJoinHint(searching, unavailable, connecting.isEmpty());
         } else for (int index = 0; index < hosts.length(); index++) {
             JSONObject device = hosts.optJSONObject(index);
             if (index > 0) addHomeDivider(joinRows);
@@ -580,35 +595,101 @@ public final class MainActivity extends Activity {
         if (!unavailable && !error.isEmpty() && connecting.isEmpty()) {
             TextView feedback = text(error, 12, false);
             feedback.setTextColor(HOME_MUTED);
+            if (!hasHosts) feedback.setGravity(Gravity.CENTER);
             appendSpace(joinRows, feedback, 8, -2);
         }
     }
 
-    private void showJoinHint(boolean searching, boolean unavailable) {
-        LinearLayout row = horizontal();
-        row.setGravity(Gravity.TOP);
-        ImageView mark = new ImageView(this);
-        mark.setImageResource(R.drawable.ic_search_share);
-        mark.setColorFilter(PhoneHostView.ACCENT);
-        mark.setPadding(dp(8), dp(8), dp(8), dp(8));
-        mark.setBackground(background(0xffeaf0f5, 10));
-        LinearLayout.LayoutParams markSpace = new LinearLayout.LayoutParams(dp(37), dp(37));
-        markSpace.rightMargin = dp(11);
-        row.addView(mark, markSpace);
-        LinearLayout copy = column();
-        copy.setBackgroundColor(Color.TRANSPARENT);
-        String heading = searching ? "正在查找附近的分享…" : unavailable ? "无法自动查找分享" : "还没找到分享";
-        copy.addView(text(heading, 18, true));
-        if (!searching) {
-            String description = unavailable ? "可以扫描连接码或输入对方的连接地址。"
-                    : "请让分享方开启「附近设备直连」，或扫描对方的二维码。";
-            TextView help = text(description, 13, false);
-            help.setTextColor(HOME_MUTED);
-            help.setLineSpacing(dp(2), 1);
-            appendSpace(copy, help, 5, -2);
+    private void showJoinHint(boolean searching, boolean unavailable, boolean canRetry) {
+        LinearLayout status = column();
+        status.setGravity(Gravity.CENTER_HORIZONTAL);
+        status.setBackgroundColor(Color.TRANSPARENT);
+        if (searching) {
+            JoinRadar radar = new JoinRadar();
+            radar.setBackground(background(0xffe5edf9, 22));
+            radar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            status.addView(radar, new LinearLayout.LayoutParams(dp(84), dp(84)));
         }
-        row.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
-        joinRows.addView(row, new LinearLayout.LayoutParams(-1, -2));
+        String title = searching ? "正在查找附近的分享…" : unavailable ? "无法自动查找分享" : "未找到附近的分享";
+        TextView heading = text(title, searching ? 18 : 24, true);
+        heading.setGravity(Gravity.CENTER);
+        if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
+        appendSpace(status, heading, searching ? 16 : 0, -2);
+        if (!searching) {
+            TextView help = text(unavailable ? "可以扫描连接码或输入对方的连接地址。" : "请让对方开启「附近设备直连」", 14, false);
+            help.setTextColor(HOME_MUTED);
+            help.setGravity(Gravity.CENTER);
+            appendSpace(status, help, 10, -2);
+            if (!unavailable) {
+                Button retry = button("重新查找", true, view -> startJoinSearch());
+                retry.setTextSize(15);
+                retry.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                retry.setMinimumWidth(dp(144));
+                retry.setStateListAnimator(null);
+                retry.setBackground(homeRipple(BLUE, 12));
+                retry.setEnabled(canRetry);
+                LinearLayout.LayoutParams retrySpace = new LinearLayout.LayoutParams(-2, -2);
+                retrySpace.topMargin = dp(24);
+                retry.setMinHeight(dp(46));
+                status.addView(retry, retrySpace);
+            }
+        }
+        joinRows.addView(status, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    private final class JoinRadar extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Shader gradient;
+        private final ValueAnimator sweep = ValueAnimator.ofFloat(0f, 360f);
+        private float angle;
+
+        JoinRadar() {
+            super(MainActivity.this);
+            float center = dp(84) / 2f;
+            gradient = new SweepGradient(center, center,
+                    new int[]{Color.TRANSPARENT, Color.TRANSPARENT, 0x99244dc9},
+                    new float[]{0f, .7f, 1f});
+            sweep.setDuration(1700);
+            sweep.setInterpolator(new LinearInterpolator());
+            sweep.setRepeatCount(ValueAnimator.INFINITE);
+            sweep.addUpdateListener(animation -> {
+                angle = (float) animation.getAnimatedValue();
+                invalidate();
+            });
+        }
+
+        @Override protected void onWindowVisibilityChanged(int visibility) {
+            super.onWindowVisibilityChanged(visibility);
+            if (sweep == null) return;
+            if (visibility == VISIBLE && (Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled())) {
+                if (!sweep.isStarted()) sweep.start();
+            } else sweep.cancel();
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            sweep.cancel();
+            super.onDetachedFromWindow();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float center = getWidth() / 2f;
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(gradient);
+            canvas.save();
+            canvas.rotate(angle - 90f, center, center);
+            canvas.drawCircle(center, center, dp(31), paint);
+            canvas.restore();
+            paint.setShader(null);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(dp(1));
+            paint.setColor(0xff9db5ea);
+            canvas.drawCircle(center, center, dp(31), paint);
+            canvas.drawCircle(center, center, dp(21), paint);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(BLUE);
+            canvas.drawCircle(center, center, dp(3), paint);
+        }
     }
 
     private LinearLayout deviceRow(JSONObject device,String details){
@@ -1934,6 +2015,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onDestroy() {
         discoveryHandler.removeCallbacks(discoveryTick);
+        discoveryHandler.removeCallbacks(joinSearchFinished);
         if(discovery!=null)connector.execute(discovery::close);
         if(verifySheet!=null){shownPair="";verifySheet.dialog.dismiss();}
         if (updater != null) updater.close();

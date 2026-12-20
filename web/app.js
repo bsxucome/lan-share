@@ -498,13 +498,18 @@
     const busy = Boolean(discovery?.connecting || joinAddressSending);
     const unavailable = !current.addresses.length || !discovery?.ready && Boolean(discovery?.error);
     const searching = joinSearching && !unavailable;
-    const title = searching ? "正在查找附近的分享…" : unavailable ? "无法自动查找分享" : "还没找到分享";
-    const help = unavailable ? "可以输入对方的连接地址。" : '请让分享方开启「附近设备直连」，或输入对方的连接地址。';
+    const title = unavailable ? "无法自动查找分享" : "未找到附近的分享";
+    const help = unavailable ? "可以输入对方的连接地址。" : "请让对方开启「附近设备直连」";
     const content = devices.length ? `<div class="join-list" aria-label="找到的分享">${devices.map(device => `
       <button type="button" class="join-row" data-action="discovery-connect" data-value="${safe(device.id)}"${busy ? " disabled" : ""}>
       ${tile(device.kind === "computer" ? "monitor" : "phone")}<span class="discovery-device"><strong>${safe(device.name)}</strong><span>${safe(device.ip)}</span></span>
       <span class="join-label">${discovery.connecting === device.id ? "连接中…" : "加入"}</span></button>`).join("")}</div>` :
-      `<div class="join-hint" role="status">${tile("search")}<div><h2>${title}</h2>${searching ? "" : `<p>${help}</p>`}</div></div>`;
+      searching ? `<div class="join-status" role="status" id="join-searching" tabindex="-1">
+        <span class="join-radar-tile" aria-hidden="true"><span class="join-radar"><span class="join-radar-sweep"></span></span></span>
+        <h2>正在查找附近的分享…</h2></div>` :
+      `<div class="join-status join-empty">
+        <div role="status"><h2>${title}</h2><p>${help}</p></div>
+        ${unavailable ? "" : button("重新查找","join-retry",{type:"primary join-retry",disabled:busy})}</div>`;
     const actions = joinAddressOpen ? `<form id="join-address-form" class="join-address-form"><div class="join-address-controls">
       <input id="join-url" type="text" inputmode="url" aria-label="连接地址" placeholder="粘贴连接地址" autocomplete="off" spellcheck="false"
         value="${safe(joinAddress)}" required${busy ? " disabled" : ""}>
@@ -513,7 +518,8 @@
       <p class="join-address-error" role="status"${joinAddressError ? "" : " hidden"}>${safe(joinAddressError)}</p></form>` :
       button("输入连接地址","join-address",{type:"join-address-toggle",glyph:"link",disabled:busy});
     const error = discovery?.ready && discovery.error && !busy && !joinAddressOpen ? `<p class="discovery-error" role="status">${safe(discovery.error)}</p>` : "";
-    return `<section class="flow-card join-card">${content}${error}<div class="join-actions">${actions}</div></section>`;
+    return `<section class="join-page"><div class="join-content${devices.length ? " has-devices" : ""}">${content}${error}</div>
+      <div class="join-actions">${actions}</div></section>`;
   }
   function networkPicker(networks) {
     const options = networks.map(entry => `<option value="${safe(entry.address)}" data-name="${safe(entry.name)}"${current.discovery?.address === entry.address ? " selected" : ""}>${safe(entry.name)} · ${safe(entry.address)}</option>`).join("");
@@ -822,7 +828,7 @@
     const tools = active ? button("结束分享","end",{type:"quiet",glyph:"end"}) : joiningPage ? "" : button("设置","settings",{type:"quiet",glyph:"settings"});
     const flow = receivedState && !terminal && !networkDown && (waiting || !active);
     return `<header class="chrome"><div class="chrome-inner"><div class="flow-heading">${heading}</div><div class="tools">${tools}</div></div></header>
-      <div class="body${flow ? waiting ? " flow-body wait-body" : " flow-body" : ""}">${panel}</div>`;
+      <div class="body${flow ? waiting ? " flow-body wait-body" : joiningPage ? " join-body" : " flow-body" : ""}">${panel}</div>`;
   }
 
   function mobileView() {
@@ -978,6 +984,10 @@
       }
       if (key && host.querySelector(`[data-action="${key}"][data-value="${value}"]`)) {
         host.querySelector(`[data-action="${key}"][data-value="${value}"]`).focus({preventScroll:true});
+      }
+      if (focused?.id === "join-searching") {
+        const nextControl = host.querySelector("#join-searching, .join-retry, .join-row");
+        nextControl?.focus({preventScroll:true});
       }
       const joinEditor = host.querySelector("#join-url");
       if (addressCursor && joinEditor && !joinEditor.disabled) {
@@ -1287,11 +1297,14 @@
         if (settingsPage.querySelector("#trust-search")) settingsPage.querySelector("#trust-search").value="";
         return syncTrustManager();
       case "join":
+      case "join-retry":
         joiningPage = true;
         joinSearching = true;
         clearTimeout(joinSearchTimer);
         joinSearchTimer = setTimeout(() => {joinSearching = false; render();},3800);
-        return render();
+        render();
+        if (action === "join-retry") host.querySelector("#join-searching")?.focus({preventScroll:true});
+        return poll();
       case "join-back":
         joiningPage = false;
         clearTimeout(joinSearchTimer);

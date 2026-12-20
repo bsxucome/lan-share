@@ -975,7 +975,7 @@ public final class MainActivity extends Activity {
         closeCamera();
         closeWeb();
         applyBars(PhoneHostView.SURFACE, true);
-        hostView = new PhoneHostView(this, hosted, this::showHome, this::endPhoneHost,
+        hostView = new PhoneHostView(this, hosted, this::requestEndPhoneHost,
                 this::pickHostFiles, () -> showDownloads(true), () -> discovery == null ? null : discovery.snapshot(),
                 this::setNearbyDiscovery, entry -> {
                     if (entry.file != null) worker.execute(() -> openLocalFile(null, entry.file, PhoneShareStorage.mime(entry.name)));
@@ -990,6 +990,20 @@ public final class MainActivity extends Activity {
             return;
         }
         discovery.makeDiscoverable(enabled);
+    }
+
+    private void requestEndPhoneHost() {
+        if (hosted == null) return;
+        for (PhoneShareServer.Entry entry : hosted.entries()) {
+            if (!"done".equals(entry.status)) {
+                new android.app.AlertDialog.Builder(this).setTitle("结束分享？")
+                        .setMessage("未完成的传输将停止，已保存的文件会保留。")
+                        .setNegativeButton("继续分享", null)
+                        .setPositiveButton("结束分享", (dialog, button) -> endPhoneHost()).show();
+                return;
+            }
+        }
+        endPhoneHost();
     }
 
     private void endPhoneHost() {
@@ -2010,7 +2024,8 @@ public final class MainActivity extends Activity {
                 if (page == web && !"true".equals(result)) showJoin();
             });
         }
-        else if ((joinRoot!=null&&joinRoot.isShown()) || (managerRoot!=null&&managerRoot.isShown()) || scanning || connectionProblem || hostView != null) showHome();
+        else if (hostView != null && hostView.isShown()) requestEndPhoneHost();
+        else if ((joinRoot!=null&&joinRoot.isShown()) || (managerRoot!=null&&managerRoot.isShown()) || scanning || connectionProblem) showHome();
         else super.onBackPressed();
     }
     @Override protected void onDestroy() {

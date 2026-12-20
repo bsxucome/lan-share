@@ -58,7 +58,6 @@ final class PhoneHostView extends LinearLayout {
     private static final int END_SHARE = 0xff963e40;
     private static final Typeface MEDIUM = Typeface.create("sans-serif-medium",Typeface.NORMAL);
     private final PhoneShareServer share;
-    private final Runnable leave;
     private final Runnable end;
     private final Runnable pick;
     private final Runnable downloads;
@@ -87,11 +86,10 @@ final class PhoneHostView extends LinearLayout {
     private LinearLayout rows;
     private String rendered = "";
 
-    PhoneHostView(Context context, PhoneShareServer share, Runnable leave, Runnable end, Runnable pick,
+    PhoneHostView(Context context, PhoneShareServer share, Runnable end, Runnable pick,
             Runnable downloads, Supplier<JSONObject> discovery, Consumer<Boolean> setNearbyDiscovery, EntryAction open) {
         super(context);
         this.share = share;
-        this.leave = leave;
         this.end = end;
         this.pick = pick;
         this.downloads = downloads;
@@ -197,9 +195,7 @@ final class PhoneHostView extends LinearLayout {
         return view;
     }
 
-    private FrameLayout header(String title) { return header(title,leave); }
-
-    private FrameLayout header(String title,Runnable backAction) {
+    private FrameLayout header(String title) {
         FrameLayout header = new FrameLayout(getContext());
         TextView text = label(title, 17, true);
         text.setGravity(Gravity.CENTER);
@@ -207,9 +203,9 @@ final class PhoneHostView extends LinearLayout {
         ImageView back = new ImageView(getContext());
         back.setImageResource(R.drawable.ic_back_share);
         back.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        back.setContentDescription("返回首页");
+        back.setContentDescription("结束分享并返回首页");
         back.setBackground(new RippleDrawable(ColorStateList.valueOf(0x25233d52), null, block(Color.WHITE, 22, false)));
-        back.setOnClickListener(v -> backAction.run());
+        back.setOnClickListener(v -> end.run());
         back.setFocusable(true);
         FrameLayout.LayoutParams backSpace = new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.START | Gravity.CENTER_VERTICAL);
         backSpace.leftMargin = dp(12);

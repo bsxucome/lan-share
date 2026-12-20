@@ -126,6 +126,7 @@ public final class MainActivity extends Activity {
     private static final int STORAGE_REQUEST = 43;
     private static final int HOST_FILE_REQUEST = 44;
     private static final int HOST_STORAGE_REQUEST = 45;
+    private static final int HOST_DOWNLOADS_REQUEST = 46;
     private static final long INITIAL_CONNECTION_TIMEOUT = 12000;
     private static final Pattern LINK = Pattern.compile(
             "^http://((?:[0-9]{1,3}\\.){3}[0-9]{1,3}):([0-9]{1,5})(/s/[0-9a-f]{48})/?$");
@@ -894,7 +895,7 @@ public final class MainActivity extends Activity {
         closeWeb();
         applyBars(PhoneHostView.SURFACE, true);
         hostView = new PhoneHostView(this, hosted, this::showHome, this::endPhoneHost,
-                this::pickHostFiles, this::showDownloads, () -> discovery == null ? null : discovery.snapshot(),
+                this::pickHostFiles, () -> showDownloads(true), () -> discovery == null ? null : discovery.snapshot(),
                 this::setNearbyDiscovery, entry -> {
                     if (entry.file != null) worker.execute(() -> openLocalFile(null, entry.file, PhoneShareStorage.mime(entry.name)));
                 });
@@ -1529,8 +1530,18 @@ public final class MainActivity extends Activity {
     }
 
     private void showDownloads() {
-        try { startActivity(new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)); }
-        catch (RuntimeException ignored) { toast("在文件管理器中打开「下载 / 局域网分享」"); }
+        showDownloads(false);
+    }
+
+    private void showDownloads(boolean fromHostMenu) {
+        Intent downloads = new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS);
+        try {
+            if (fromHostMenu) startActivityForResult(downloads,HOST_DOWNLOADS_REQUEST);
+            else startActivity(downloads);
+        } catch (RuntimeException ignored) {
+            toast("在文件管理器中打开「下载 / 局域网分享」");
+            if (fromHostMenu && hostView != null) hostView.restoreConnectionMenu();
+        }
     }
 
     private void openReceived(WebView page, String fileId, String source, String originalSource) {
@@ -1848,6 +1859,10 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request,result,data);
+        if (request == HOST_DOWNLOADS_REQUEST) {
+            if (hostView != null) hostView.restoreConnectionMenu();
+            return;
+        }
         if (request == AppUpdater.INSTALL_PERMISSION) { updater.permissionResult(); return; }
         if (request != HOST_FILE_REQUEST && (request != FILE_REQUEST || chooser == null)) return;
         List<Uri> files = new ArrayList<>();

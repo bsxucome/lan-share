@@ -80,6 +80,7 @@ final class PhoneHostView extends LinearLayout {
     private PhoneSheet shareSheet;
     private NearbyGuide shareGuide;
     private PopupWindow connectionMenu;
+    private boolean connectionMenuRestorePending;
     private ScrollView deviceScroll;
     private String deviceSignature = "";
     private Button connectionButton;
@@ -113,6 +114,23 @@ final class PhoneHostView extends LinearLayout {
         if (shareSheet != null) shareSheet.dialog.dismiss();
         if (connectionMenu != null) connectionMenu.dismiss();
         super.onDetachedFromWindow();
+    }
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && connectionMenuRestorePending) post(this::restoreConnectionMenuIfReady);
+    }
+
+    void restoreConnectionMenu() {
+        connectionMenuRestorePending = true;
+        post(this::restoreConnectionMenuIfReady);
+    }
+
+    private void restoreConnectionMenuIfReady() {
+        if (!connectionMenuRestorePending || !isAttachedToWindow() || !hasWindowFocus() || waiting
+                || shareSheet != null || connectionMenu != null || !connectionButton.isShown()) return;
+        connectionMenuRestorePending = false;
+        showConnectionMenu();
     }
 
     @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
@@ -445,13 +463,21 @@ final class PhoneHostView extends LinearLayout {
     }
 
     private void withQr(Runnable show) {
+        withQr(show,null);
+    }
+
+    private void withQr(Runnable show, Runnable onQrUnavailable) {
         if (!share.secureOnly()) { show.run(); return; }
-        new android.app.AlertDialog.Builder(getContext()).setTitle("连接码分享")
+        android.app.AlertDialog prompt = new android.app.AlertDialog.Builder(getContext()).setTitle("连接码分享")
                 .setMessage("开启后，持有连接码的浏览器设备可加入当前分享。浏览器使用 HTTP 传输。")
                 .setNegativeButton("取消",null).setPositiveButton("显示连接码",(dialog,which) -> {
                     try { share.enableQr(); show.run(); }
                     catch (IOException error) { Toast.makeText(getContext(),"暂时无法开启连接码分享",Toast.LENGTH_SHORT).show(); }
-                }).show();
+                }).create();
+        if (onQrUnavailable != null) prompt.setOnDismissListener(d -> {
+            if (share.secureOnly()) onQrUnavailable.run();
+        });
+        prompt.show();
     }
 
     private void updateDeviceList(List<PhoneShareServer.Peer> peers) {
@@ -520,6 +546,7 @@ final class PhoneHostView extends LinearLayout {
 
     private void showTransfers() {
         waiting = false;
+        connectionMenuRestorePending = false;
         if (connectionMenu != null) connectionMenu.dismiss();
         removeAllViews();
         messageScroll = null;
@@ -643,7 +670,7 @@ final class PhoneHostView extends LinearLayout {
         content.addView(divider,dividerSpace);
         content.addView(connectionMenuItem("下载记录",R.drawable.ic_share_folder,false,downloads),new LayoutParams(-1,-2));
         content.addView(connectionMenuItem("连接码",R.drawable.ic_share_qr,false,
-                () -> withQr(this::showConnectionCode)),new LayoutParams(-1,-2));
+                () -> withQr(this::showConnectionCode,this::restoreConnectionMenu)),new LayoutParams(-1,-2));
         content.addView(connectionMenuItem("附近设备直连",R.drawable.ic_share_devices,false,
                 this::showNearbyConnection),new LayoutParams(-1,-2));
         FrameLayout endRow = new FrameLayout(getContext());
@@ -711,10 +738,7 @@ final class PhoneHostView extends LinearLayout {
         sheet.body.addView(qrImage(length),qrSpace);
         addSpaced(sheet.body,button("复制连接地址",false,this::copyAddress),8,-2);
         String name = PhoneShareServer.nickname(getContext());
-        addSpaced(sheet.body,button("我的昵称 · " + (name.isEmpty() ? "自动分配" : name),false,() -> {
-            sheet.dialog.dismiss();
-            editNickname();
-        }),6,-2);
+        addSpaced(sheet.body,button("我的昵称 · " + (name.isEmpty() ? "自动分配" : name),false,this::editNickname),6,-2);
         showConnectionSheet(sheet);
     }
 
@@ -733,6 +757,7 @@ final class PhoneHostView extends LinearLayout {
             if (shareSheet == sheet) {
                 shareSheet = null;
                 shareGuide = null;
+                restoreConnectionMenu();
             }
         });
         sheet.show(null);

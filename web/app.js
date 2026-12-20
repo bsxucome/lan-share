@@ -845,6 +845,8 @@
     const badge = pending.length ? `<span class="count" aria-label="${pending.length} 个待接收">${pending.length}</span>` : "";
     const downloads = desktopGuest ? button("接收目录","join-folder",{type:"quiet",glyph:"folder",iconOnly:true}) :
       !android || nativeDownloads ? button("下载记录","downloads",{type:"quiet",glyph:"folder",iconOnly:true}) : "";
+    const desktopExit = desktopGuest ? button("退出分享","guest-leave",{type:"guest-header-leave",glyph:"end"}) : "";
+    const initialTools = desktopGuest ? `<div class="guest-header-tools">${downloads}${desktopExit}</div>` : downloads;
     const header = receivedState && (!terminal || current.files.length) ? `<header class="phone-toolbar"><div class="phone-toolbar-inner">
       <div class="tabs" role="group" aria-label="收发文件">
         ${button("接收" + badge,"tab",{value:"receive",pressed:receive})}
@@ -852,7 +854,7 @@
         ${Number.isSafeInteger(current.messageCount) ? messageTab() : ""}
       </div>
       <div class="session-tools">${guestControls(receive ? downloads : "")}</div>
-    </div></header>` : `<header class="chrome"><div class="chrome-inner">${appTitle}${downloads}</div></header>`;
+    </div></header>` : `<header class="chrome"><div class="chrome-inner">${appTitle}${initialTools}</div></header>`;
     const device = current.peer || desktopGuest ? "对方设备" : "电脑";
     const title = guestLeft ? "已退出分享" : sessionEnded ? device + "已结束分享" : terminal ? "连接码已失效" : "暂时连不上" + device;
     const help = terminal ? "请扫描" + device + "上的新连接码" : nativeReconnect ? "正在重试连接…" : device + "重新开启分享后，请扫新码";
@@ -862,11 +864,10 @@
         </section>` : "";
     const showTransfers = receivedState && (!terminal || current.files.length > 0);
     const empty = receive ? unavailable ? "暂无接收记录" : "暂无待接收文件" : "暂无发送记录";
-    const desktopBar = desktopGuest && showTransfers ? `<header class="chrome"><div class="chrome-inner">${appTitle}</div></header>` : "";
+    const desktopBar = desktopGuest && showTransfers ? `<header class="chrome"><div class="chrome-inner">${appTitle}${desktopExit}</div></header>` : "";
     const connected = current.active && !unavailable;
     const desktopFooter = desktopGuest ? `<footer class="guest-footer"><div><span class="guest-footer-state${connected ? " connected" : ""}">
-      <i class="guest-status-dot" aria-hidden="true"></i>${connected ? "已连接" : "已断开"} · ${safe(sharingDeviceName())}</span>
-      ${button("退出分享","guest-leave",{type:"quiet guest-footer-leave"})}</div></footer>` : "";
+      <i class="guest-status-dot" aria-hidden="true"></i>${connected ? "已连接" : "已断开"} · ${safe(sharingDeviceName())}</span></div></footer>` : "";
     return `${desktopBar}${header}
     <div class="body">
         ${status}

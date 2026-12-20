@@ -33,6 +33,8 @@
     lock:'<rect x="6" y="11" width="12" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4m-4 4v2"/>',
     search:'<circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/>',
     link:'<path d="m10 14 4-4m-5 6-2 2a3.5 3.5 0 0 1-5-5l4-4a3.5 3.5 0 0 1 5 0m4-1 2-2a3.5 3.5 0 0 1 5 5l-4 4a3.5 3.5 0 0 1-5 0" transform="translate(1.14 1.14) scale(.9)"/>',
+    unlinked:'<path d="M8 10H5a3 3 0 0 0 0 6h4a3 3 0 0 0 2-1m5-5h3a3 3 0 0 1 0 6h-4a3 3 0 0 1-2-1M12 4v3m-4-2 1.5 2M16 5l-1.5 2"/>',
+    more:'<path d="M5 12h.01m6.99 0h.01m6.99 0h.01" stroke-width="3"/>',
     wifi:'<path d="M3 8a15 15 0 0 1 18 0M6 12a10 10 0 0 1 12 0m-9 4a5 5 0 0 1 6 0m-3 4h.01"/>',
     send:'<path d="M4 12 20 4l-5 16-4-7-7-1zm7 1 9-9"/>',
     x:'<path d="m6 6 12 12M18 6 6 18"/>',
@@ -116,7 +118,7 @@
   let trustTab = "trusted";
   let trustQuery = "";
   let pairingDialog = "";
-  let pairingTrust = false;
+  let pairingConfirming = "";
   let textSession = "";
   let messageList = [];
   let messageDraft = "";
@@ -550,23 +552,40 @@
   function updatePairingDialog() {
     const pair = current.discovery?.pairing;
     if (!pair) {
-      if (pairingDialog) {pairingDialog="";pairingTrust=false;if(dialog.open && dialog.querySelector(".pairing-verify")) dialog.close();}
+      if (pairingDialog) {
+        pairingDialog = "";
+        if (dialog.open && dialog.querySelector(".pairing-verify")) dialog.close();
+      }
       return;
     }
-    if (pairingDialog!==pair.id) {
-      pairingDialog=pair.id;
-      pairingTrust=false;
-      dialogView("首次连接验证",`<div class="pairing-verify"><div class="pairing-peer">${tile(pair.kind==="computer"?"monitor":"phone")}<div><strong>${safe(pair.peer)}</strong><p>${safe(pair.ip)}</p></div></div>
-        <div class="pairing-code"><p>请核对两台设备显示的验证码</p><strong>${safe(pair.code.slice(0,3)+" "+pair.code.slice(3))}</strong><p id="pairing-time"></p></div>
-        <div class="pairing-trust"><label><input id="pairing-remember" type="checkbox">信任此设备，下次直接连接</label>${button("屏蔽","pairing-block",{type:"quiet"})}</div><p id="pairing-status" class="pairing-status"></p></div>`,
-        button("取消","pairing-cancel")+button("确认连接","pairing-confirm",{type:"primary"}));
+    if (pairingDialog !== pair.id) {
+      pairingDialog = pair.id;
+      const more = `<button type="button" class="quiet icon-button pairing-more" data-action="pairing-more" aria-label="更多"
+        aria-expanded="false" aria-controls="pairing-options">${icon("more")}</button>`;
+      dialogView("核对验证码",`<div class="pairing-verify">
+        <p class="pairing-instruction">与「${safe(pair.peer)}」上的验证码一致后确认</p>
+        <div class="pairing-code"><strong>${safe(pair.code.slice(0,3) + " " + pair.code.slice(3))}</strong><p id="pairing-time"></p></div>
+        <div id="pairing-options" class="pairing-options" hidden>
+          <p>设备地址 · ${safe(pair.ip)}</p>
+          <label><input id="pairing-remember" type="checkbox">信任此设备，下次直接连接</label>
+          ${button("屏蔽设备","pairing-block",{type:"quiet"})}
+        </div>
+        </div>`,button("取消","pairing-cancel") + button("确认连接","pairing-confirm",{type:"primary"}),false,more);
     }
     if (!dialog.querySelector(".pairing-verify")) return;
-    dialog.querySelector("#pairing-time").textContent = Math.max(0,Math.ceil((pair.until-Date.now())/1000))+" 秒内有效";
-    dialog.querySelector("#pairing-status").textContent = pair.confirmed ? "已确认，等待对方确认" : "";
+    const seconds = Math.max(0,Math.ceil((pair.until - Date.now()) / 1000));
+    dialog.querySelector("#pairing-time").textContent = pair.confirmed ? `等待对方确认 · ${seconds} 秒` : `剩余 ${seconds} 秒`;
     const confirm = dialog.querySelector('[data-action="pairing-confirm"]');
-    confirm.disabled=pair.confirmed;confirm.textContent=pair.confirmed?"已确认":"确认连接";
-    dialog.querySelector("#pairing-remember").disabled=pair.confirmed;
+    confirm.disabled = pair.confirmed || pairingConfirming === pair.id || seconds === 0;
+    confirm.textContent = pair.confirmed ? "已确认" : "确认连接";
+    dialog.querySelector("#pairing-remember").disabled = confirm.disabled;
+  }
+
+  function setPairingOptions(open, restoreFocus = false) {
+    const more = dialog.querySelector('[data-action="pairing-more"]');
+    dialog.querySelector("#pairing-options").hidden = !open;
+    more.setAttribute("aria-expanded",String(open));
+    if (restoreFocus) more.focus();
   }
   async function discoveryAction(action,fields) {
     current=await api("/discovery/"+action,"POST",fields);
@@ -807,6 +826,18 @@
   }
 
   function mobileView() {
+    if (terminal && !guestLeft && (desktopGuest || nativeLeave || nativeReconnect)) {
+      const folder = desktopGuest ? button("接收目录","join-folder",{type:"quiet",glyph:"folder"}) :
+        button("下载记录","downloads",{type:"quiet",glyph:"folder",iconOnly:true});
+      const title = sessionEnded ? "对方已结束分享" : desktopGuest ? "连接已失效" : "连接码已失效";
+      return `<header class="chrome"><div class="chrome-inner">${appTitle}${folder}</div></header>
+        <div class="body flow-body end-body">
+          <section class="flow-card end-card" aria-labelledby="session-message-title">
+            ${tile("unlinked")}<h2 id="session-message-title" tabindex="-1">${title}</h2>
+            ${button("返回加入分享","join-again",{type:"primary"})}
+          </section>
+        </div>`;
+    }
     const unavailable = terminal || networkDown;
     const receive = tab === "receive";
     const files = current.files.filter(file => file.kind === (receive ? "out" : "in"));
@@ -831,7 +862,7 @@
         </section>` : "";
     const showTransfers = receivedState && (!terminal || current.files.length > 0);
     const empty = receive ? unavailable ? "暂无接收记录" : "暂无待接收文件" : "暂无发送记录";
-    const desktopBar = desktopGuest ? `<header class="chrome"><div class="chrome-inner">${appTitle}</div></header>` : "";
+    const desktopBar = desktopGuest && showTransfers ? `<header class="chrome"><div class="chrome-inner">${appTitle}</div></header>` : "";
     const connected = current.active && !unavailable;
     const desktopFooter = desktopGuest ? `<footer class="guest-footer"><div><span class="guest-footer-state${connected ? " connected" : ""}">
       <i class="guest-status-dot" aria-hidden="true"></i>${connected ? "已连接" : "已断开"} · ${safe(sharingDeviceName())}</span>
@@ -1112,9 +1143,11 @@
     render();
   }
 
-  function dialogView(title, body, actions, sheet = false) {
+  function dialogView(title, body, actions, sheet = false, headingAction = "") {
     dialog.classList.toggle("phone-sheet",sheet && mobile);
-    dialog.innerHTML = sheet && mobile ? `<div class="sheet-handle" aria-hidden="true"></div><div class="sheet-heading"><h2 id="modal-title">${title}</h2>${button("关闭","close",{type:"soft",glyph:"x",iconOnly:true})}</div>${body}${actions ? `<menu>${actions}</menu>` : ""}` : `<h2 id="modal-title">${title}</h2>${body}<menu>${actions}</menu>`;
+    const heading = `<h2 id="modal-title">${title}</h2>`;
+    dialog.innerHTML = sheet && mobile ? `<div class="sheet-handle" aria-hidden="true"></div><div class="sheet-heading">${heading}${button("关闭","close",{type:"soft",glyph:"x",iconOnly:true})}</div>${body}${actions ? `<menu>${actions}</menu>` : ""}` :
+      `${headingAction ? `<div class="dialog-heading">${heading}${headingAction}</div>` : heading}${body}<menu>${actions}</menu>`;
     if (!dialog.open) dialog.showModal();
   }
 
@@ -1282,6 +1315,11 @@
         return leaveGuest();
       case "guest-leave-confirm":
         return leaveGuest();
+      case "join-again":
+        if (desktopGuest) return leaveGuest();
+        if (nativeLeave) return handle("guest-leave");
+        if (nativeReconnect) location.href = prefix + "/reconnect";
+        return;
       case "join-folder":
         return desktopCommand("/folder");
       case "discovery-prompt": {
@@ -1304,13 +1342,27 @@
         await discoveryAction("manage",{id:value,action:action.slice("discovery-".length)});
         if (!settingsPage.hidden) settingsFeedback(action==="discovery-block"?"已屏蔽设备":action==="discovery-revoke"?"已取消信任":"已解除屏蔽");
         return;
-      case "pairing-confirm":
-        pairingTrust=dialog.querySelector("#pairing-remember")?.checked;
-        return discoveryAction("confirm",{id:pairingDialog,trust:pairingTrust});
+      case "pairing-more":
+        return setPairingOptions(dialog.querySelector("#pairing-options").hidden);
+      case "pairing-confirm": {
+        const id = pairingDialog;
+        if (!id || pairingConfirming === id || current.discovery?.pairing?.confirmed) return;
+        pairingConfirming = id;
+        setPairingOptions(false);
+        try {
+          await discoveryAction("confirm",{id,trust:dialog.querySelector("#pairing-remember").checked});
+        } finally {
+          if (pairingConfirming === id) pairingConfirming = "";
+          updatePairingDialog();
+        }
+        return;
+      }
       case "pairing-cancel":
-      case "pairing-block":
-        await discoveryAction("cancel",{id:pairingDialog,block:action==="pairing-block"});
-        pairingDialog="";dialog.close();return;
+      case "pairing-block": {
+        const id = pairingDialog;
+        if (id) await discoveryAction("cancel",{id,block:action === "pairing-block"});
+        return;
+      }
       case "settings-receive":
         if (settingsData.receiveMode !== value) return savePageSettings({receiveMode:value});
         return;
@@ -1532,7 +1584,8 @@
       showNotice(error.message);
     } finally {
       if (control.dataset.action !== "cancel-update") {
-        control.disabled = control.dataset.action === "pairing-confirm" ? Boolean(current.discovery?.pairing?.confirmed) :
+        const pair = current.discovery?.pairing;
+        control.disabled = control.dataset.action === "pairing-confirm" ? !pair || pair.confirmed || pairingConfirming === pair.id || pair.until <= Date.now() :
           control.dataset.action === "message-send" && (messageSending || !messageDraft.trim() || !current.active || networkDown || terminal);
       }
     }
@@ -1546,13 +1599,21 @@
   document.addEventListener("input",event=>{
     if(event.target.id==="trust-search"){trustQuery=event.target.value;syncTrustManager();}
   });
+  dialog.addEventListener("click",event => {
+    const options = dialog.querySelector("#pairing-options");
+    if (options && !options.hidden && !event.target.closest("#pairing-options, .pairing-more")) setPairingOptions(false);
+  });
   dialog.addEventListener("cancel",event=>{
     const cancelUpdate = dialog.querySelector('[data-action="cancel-update"]');
     if (cancelUpdate) {
       event.preventDefault();
       if (!cancelUpdate.disabled) cancelUpdate.click();
     }
-    if(pairingDialog){event.preventDefault();void handle("pairing-cancel","").catch(error=>showNotice(error.message));}
+    if (pairingDialog) {
+      event.preventDefault();
+      if (dialog.querySelector("#pairing-options")?.hidden === false) setPairingOptions(false,true);
+      else void handle("pairing-cancel","").catch(error=>showNotice(error.message));
+    }
   });
   host.addEventListener("input", event => {
     if (event.target.id === "join-url") {

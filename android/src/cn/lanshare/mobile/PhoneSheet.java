@@ -22,6 +22,10 @@ final class PhoneSheet {
     private final Context context;
 
     PhoneSheet(Context context, String title) {
+        this(context,title,null);
+    }
+
+    PhoneSheet(Context context, String title, View headingAction) {
         this.context = context;
         dialog = new Dialog(context);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -53,15 +57,17 @@ final class PhoneSheet {
         label.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
         label.setTextColor(PhoneHostView.INK);
         heading.addView(label,new LinearLayout.LayoutParams(0,-2,1));
-        ImageButton close = new ImageButton(context);
-        close.setImageResource(R.drawable.ic_close_share);
-        close.setContentDescription("关闭");
-        GradientDrawable closeBackground = new GradientDrawable();
-        closeBackground.setColor(0xffedf1f4);
-        closeBackground.setCornerRadius(dp(10));
-        close.setBackground(closeBackground);
-        close.setOnClickListener(v -> dialog.dismiss());
-        heading.addView(close,new LinearLayout.LayoutParams(dp(35),dp(35)));
+        if (headingAction == null) {
+            ImageButton close = new ImageButton(context);
+            close.setImageResource(R.drawable.ic_close_share);
+            close.setContentDescription("关闭");
+            GradientDrawable closeBackground = new GradientDrawable();
+            closeBackground.setColor(0xffedf1f4);
+            closeBackground.setCornerRadius(dp(10));
+            close.setBackground(closeBackground);
+            close.setOnClickListener(v -> dialog.dismiss());
+            heading.addView(close,new LinearLayout.LayoutParams(dp(35),dp(35)));
+        } else heading.addView(headingAction,new LinearLayout.LayoutParams(dp(44),dp(44)));
         LinearLayout.LayoutParams headingSpace = new LinearLayout.LayoutParams(-1,-2);
         headingSpace.bottomMargin = dp(15);
         panel.addView(heading,headingSpace);

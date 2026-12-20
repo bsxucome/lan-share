@@ -68,6 +68,7 @@ import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
+import android.widget.PopupWindow;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -171,9 +172,10 @@ public final class MainActivity extends Activity {
     private EditText managerSearch;
     private String listSignature="", managerSignature="", managerTab="trusted", shownPair="";
     private PhoneSheet verifySheet;
-    private TextView verifyTime, verifyStatus;
+    private TextView verifyTime;
     private Button verifyConfirm;
     private CheckBox verifyRemember;
+    private boolean verifySubmitting;
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -426,6 +428,7 @@ public final class MainActivity extends Activity {
 
     private void showJoin() {
         if (hosted != null || startingHost) return;
+        connectionProblem = false;
         scanning = false;
         closeCamera();
         closeWeb();
@@ -520,13 +523,17 @@ public final class MainActivity extends Activity {
         }
         JSONObject pending=state.optJSONObject("pairing");
         if(pending==null){if(verifySheet!=null){shownPair="";verifySheet.dialog.dismiss();verifySheet=null;}return;}
-        if(!pending.optString("id").equals(shownPair)){showVerification(pending);}
-        if(verifySheet!=null){
-            long seconds=Math.max(0,(pending.optLong("until")-System.currentTimeMillis()+999)/1000);
-            updateText(verifyTime,seconds+" 秒内有效");
-            boolean confirmed=pending.optBoolean("confirmed");updateText(verifyConfirm,confirmed?"已确认":"确认连接");verifyConfirm.setEnabled(!confirmed);
-            verifyRemember.setEnabled(!confirmed);updateText(verifyStatus,confirmed?"已确认，等待对方确认":"");
-        }
+        if (!pending.optString("id").equals(shownPair)) showVerification(pending);
+        else if (verifySheet != null) updateVerificationState(pending);
+    }
+
+    private void updateVerificationState(JSONObject pending) {
+        long seconds = Math.max(0,(pending.optLong("until") - System.currentTimeMillis() + 999) / 1000);
+        boolean confirmed = pending.optBoolean("confirmed");
+        updateText(verifyTime,(confirmed ? "等待对方确认 · " : "剩余 ") + seconds + " 秒");
+        updateText(verifyConfirm,confirmed ? "已确认" : "确认连接");
+        verifyConfirm.setEnabled(!confirmed && !verifySubmitting && seconds > 0);
+        verifyRemember.setEnabled(verifyConfirm.isEnabled());
     }
     private void updateJoinRows(JSONObject state) {
         String error = state == null ? "" : state.optString("error");
@@ -676,27 +683,111 @@ public final class MainActivity extends Activity {
         managerRows=column();managerRows.setBackground(homeOutline(HOME_LINE,15));managerRows.setPadding(dp(9),0,dp(9),0);appendSpace(body,managerRows,11,-2);
         scroll.addView(body,new ScrollView.LayoutParams(-1,-2));root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));managerRoot=root;setContentView(root);updateDiscovery();
     }
-    private void showVerification(JSONObject pending){
-        if(verifySheet!=null){shownPair="";verifySheet.dialog.dismiss();}
-        final String id=pending.optString("id");shownPair=id;PhoneSheet sheet=new PhoneSheet(this,"首次连接验证");verifySheet=sheet;
-        TextView peer=text(pending.optString("peer"),17,true);sheet.body.addView(peer);TextView ip=text(pending.optString("ip"),13,false);ip.setTextColor(HOME_MUTED);appendSpace(sheet.body,ip,3,-2);
-        LinearLayout panel=column();panel.setBackground(background(0xfff3f6f9,12));panel.setPadding(dp(12),dp(12),dp(12),dp(12));panel.setGravity(Gravity.CENTER);
-        TextView hint=text("请核对两台设备显示的验证码",12,false);hint.setTextColor(HOME_MUTED);panel.addView(hint);
-        String code=pending.optString("code");if(code.length()==6)code=code.substring(0,3)+" "+code.substring(3);
-        TextView number=text(code,31,true);number.setLetterSpacing(.16f);panel.addView(number);verifyTime=text("",12,false);verifyTime.setTextColor(HOME_MUTED);panel.addView(verifyTime);appendSpace(sheet.body,panel,13,-2);
-        LinearLayout options=horizontal();verifyRemember=new CheckBox(this);verifyRemember.setText("信任此设备，下次直接连接");verifyRemember.setTextColor(HOME_MUTED);verifyRemember.setTextSize(13);verifyRemember.setButtonTintList(ColorStateList.valueOf(PhoneHostView.ACCENT));options.addView(verifyRemember,new LinearLayout.LayoutParams(0,dp(46),1));
-        Button block=button("屏蔽",false,view->{discovery.cancel(id,true);sheet.dialog.dismiss();});block.setTextColor(HOME_MUTED);block.setBackground(homeRipple(Color.TRANSPARENT,8));options.addView(block,new LinearLayout.LayoutParams(-2,dp(40)));appendSpace(sheet.body,options,7,-2);
-        verifyStatus=text("",12,false);verifyStatus.setTextColor(0xff2b735d);verifyStatus.setGravity(Gravity.CENTER);appendSpace(sheet.body,verifyStatus,0,dp(21));
-        LinearLayout buttons=horizontal();Button cancel=homeControl("取消",0,false,view->sheet.dialog.dismiss());LinearLayout.LayoutParams cancelSpace=new LinearLayout.LayoutParams(0,dp(44),1);cancelSpace.rightMargin=dp(10);buttons.addView(cancel,cancelSpace);
-        verifyConfirm=homeControl("确认连接",0,true,view->{
-            boolean remember=verifyRemember.isChecked();
-            view.setEnabled(false);
-            worker.execute(()->{
-                try{discovery.confirm(id,remember);runOnUiThread(this::updateDiscovery);}
-                catch(IOException error){runOnUiThread(()->{if(id.equals(shownPair))toast(error.getMessage());updateDiscovery();});}
+    private void showVerification(JSONObject pending) {
+        if (verifySheet != null) {
+            shownPair = "";
+            verifySheet.dialog.dismiss();
+        }
+        String id = pending.optString("id");
+        shownPair = id;
+        verifySubmitting = false;
+        ImageButton more = new ImageButton(this);
+        more.setImageResource(R.drawable.ic_share_more);
+        more.setContentDescription("更多");
+        more.setBackground(homeRipple(Color.TRANSPARENT,8));
+        PhoneSheet sheet = new PhoneSheet(this,"核对验证码",more);
+        verifySheet = sheet;
+
+        TextView instruction = text("与「" + pending.optString("peer") + "」上的验证码一致后确认",14,false);
+        instruction.setTextColor(HOME_MUTED);
+        sheet.body.addView(instruction,new LinearLayout.LayoutParams(-1,-2));
+        LinearLayout panel = column();
+        GradientDrawable panelBackground = background(0xffedf3f9,12);
+        panelBackground.setStroke(dp(1),HOME_LINE);
+        panel.setBackground(panelBackground);
+        panel.setPadding(dp(12),dp(12),dp(12),dp(12));
+        panel.setGravity(Gravity.CENTER);
+        String code = pending.optString("code");
+        if (code.length() == 6) code = code.substring(0,3) + " " + code.substring(3);
+        TextView number = text(code,32,true);
+        number.setLetterSpacing(.16f);
+        number.setGravity(Gravity.CENTER);
+        panel.addView(number);
+        verifyTime = text("",13,false);
+        verifyTime.setTextColor(HOME_MUTED);
+        verifyTime.setGravity(Gravity.CENTER);
+        panel.addView(verifyTime);
+        appendSpace(sheet.body,panel,12,-2);
+
+        LinearLayout options = column();
+        options.setBackgroundColor(Color.TRANSPARENT);
+        options.setPadding(dp(12),dp(8),dp(12),dp(8));
+        TextView address = text("设备地址 · " + pending.optString("ip"),12,false);
+        address.setTextColor(HOME_MUTED);
+        options.addView(address);
+        verifyRemember = new CheckBox(this);
+        verifyRemember.setText("信任此设备，下次直接连接");
+        verifyRemember.setTextColor(INK);
+        verifyRemember.setTextSize(13);
+        verifyRemember.setButtonTintList(ColorStateList.valueOf(PhoneHostView.ACCENT));
+        options.addView(verifyRemember,new LinearLayout.LayoutParams(-1,-2));
+        Button block = homeControl("屏蔽设备",0,false,view -> {
+            if (id.equals(shownPair)) {
+                discovery.cancel(id,true);
+                shownPair = "";
+                sheet.dialog.dismiss();
+            }
+        });
+        options.addView(block,new LinearLayout.LayoutParams(-1,dp(44)));
+        PopupWindow menu = new PopupWindow(options,
+                Math.min(dp(270),getResources().getDisplayMetrics().widthPixels - dp(36)),-2,true);
+        menu.setBackgroundDrawable(homeOutline(HOME_LINE,12));
+        menu.setElevation(dp(8));
+        menu.setOutsideTouchable(true);
+        more.setOnClickListener(view -> menu.showAsDropDown(more,0,dp(3),Gravity.END));
+
+        LinearLayout buttons = horizontal();
+        Button cancel = homeControl("取消",0,false,view -> sheet.dialog.dismiss());
+        LinearLayout.LayoutParams cancelSpace = new LinearLayout.LayoutParams(0,dp(46),1);
+        cancelSpace.rightMargin = dp(10);
+        buttons.addView(cancel,cancelSpace);
+        verifyConfirm = homeControl("确认连接",0,true,view -> {
+            if (verifySubmitting || !id.equals(shownPair)) return;
+            boolean remember = verifyRemember.isChecked();
+            verifySubmitting = true;
+            verifyConfirm.setEnabled(false);
+            verifyRemember.setEnabled(false);
+            menu.dismiss();
+            worker.execute(() -> {
+                String error = null;
+                try { discovery.confirm(id,remember); }
+                catch (IOException failure) { error = failure.getMessage(); }
+                String message = error;
+                runOnUiThread(() -> {
+                    if (!id.equals(shownPair)) return;
+                    verifySubmitting = false;
+                    if (message != null) toast(message);
+                    updateDiscovery();
+                });
             });
-        });buttons.addView(verifyConfirm,new LinearLayout.LayoutParams(0,dp(44),1));appendSpace(sheet.body,buttons,6,-2);
-        sheet.dialog.setOnDismissListener(d->{if(id.equals(shownPair)){discovery.cancel(id,false);shownPair="";}if(verifySheet==sheet)verifySheet=null;});
+        });
+        int[][] enabledStates = {{-android.R.attr.state_enabled},{}};
+        StateListDrawable confirmFill = new StateListDrawable();
+        confirmFill.addState(enabledStates[0],background(0xffe7edf1,10));
+        confirmFill.addState(enabledStates[1],background(PhoneHostView.ACCENT,10));
+        verifyConfirm.setBackground(new RippleDrawable(ColorStateList.valueOf(HOME_PRESS),confirmFill,null));
+        verifyConfirm.setTextColor(new ColorStateList(enabledStates,new int[]{HOME_MUTED,Color.WHITE}));
+        buttons.addView(verifyConfirm,new LinearLayout.LayoutParams(0,dp(46),1));
+        appendSpace(sheet.body,buttons,12,-2);
+        sheet.dialog.setOnDismissListener(d -> {
+            menu.dismiss();
+            if (id.equals(shownPair)) {
+                discovery.cancel(id,false);
+                shownPair = "";
+            }
+            if (verifySheet == sheet) verifySheet = null;
+        });
+        updateVerificationState(pending);
         sheet.show(null);
     }
     private PeerDiscovery.Share openNativeHost(PeerDiscovery.NetworkInfo network)throws IOException{
@@ -969,7 +1060,7 @@ public final class MainActivity extends Activity {
         LinearLayout screen = column();
         web = new WebView(this);
         WebView page = web;
-        Runnable timeout = () -> showConnectionProblem(page, false);
+        Runnable timeout = () -> showConnectionProblem(page, 0);
         web.setBackgroundColor(PAPER);
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setDomStorageEnabled(true);
@@ -994,7 +1085,7 @@ public final class MainActivity extends Activity {
             @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (request.isForMainFrame() && request.getUrl().toString().equals(pageConnection)) {
                     view.removeCallbacks(timeout);
-                    view.post(() -> showConnectionProblem(view, false));
+                    view.post(() -> showConnectionProblem(view, 0));
                 }
             }
             @Override public void onReceivedHttpError(WebView view, WebResourceRequest request,
@@ -1002,8 +1093,7 @@ public final class MainActivity extends Activity {
                 if (request.isForMainFrame() && request.getUrl().toString().equals(pageConnection)) {
                     view.removeCallbacks(timeout);
                     int status = response.getStatusCode();
-                    view.post(() -> showConnectionProblem(view,
-                            status == HttpURLConnection.HTTP_NOT_FOUND || status == HttpURLConnection.HTTP_GONE));
+                    view.post(() -> showConnectionProblem(view,status));
                 }
             }
             @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
@@ -1147,11 +1237,16 @@ public final class MainActivity extends Activity {
         return false;
     }
 
-    private void showConnectionProblem(WebView page, boolean expired) {
+    private void showConnectionProblem(WebView page, int status) {
         if (web != page) return;
+        String session = pageConnection;
         closeWeb();
         connectionProblem = true;
         getWindow().setNavigationBarColor(Build.VERSION.SDK_INT >= 26 ? Color.WHITE : INK);
+        if (status == HttpURLConnection.HTTP_NOT_FOUND || status == HttpURLConnection.HTTP_GONE) {
+            showEndedShare(status == HttpURLConnection.HTTP_GONE,session);
+            return;
+        }
         LinearLayout screen = column();
         screen.setBackgroundColor(Color.WHITE);
         screen.addView(toolbar("局域网分享", false, true));
@@ -1160,32 +1255,72 @@ public final class MainActivity extends Activity {
         LinearLayout panel = column();
         panel.setBackgroundColor(Color.WHITE);
         panel.setPadding(dp(16), dp(27), dp(16), dp(24));
-        TextView title = text(expired ? "连接码已失效" : "暂时连不上电脑", 24, true);
+        TextView title = text("暂时连不上电脑",24,true);
         if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         panel.addView(title, new LinearLayout.LayoutParams(-1, -2));
-        TextView detail = text(expired ? "请扫描对方设备上的新连接码。" : "确认对方正在分享。使用 VPN 时，请允许访问局域网。", 14, false);
+        TextView detail = text("确认对方正在分享。使用 VPN 时，请允许访问局域网。",14,false);
         detail.setTextColor(HOME_MUTED);
         LinearLayout.LayoutParams detailSpace = new LinearLayout.LayoutParams(-1, -2);
         detailSpace.topMargin = dp(6);
         detailSpace.bottomMargin = dp(19);
         panel.addView(detail, detailSpace);
 
-        Button primary = expired ? button("重新连接", true, view -> returnToPairing())
-                : button("重试", true, view -> showWeb());
+        Button primary = button("重试",true,view -> showWeb());
         primary.setBackground(homeRipple(HOME_ACCENT, 9));
         panel.addView(primary, new LinearLayout.LayoutParams(-1, -2));
-        if (!expired) {
-            Button reconnect = button("重新连接", false, view -> returnToPairing());
-            reconnect.setTextColor(HOME_ACCENT);
-            reconnect.setBackground(homeRipple(Color.TRANSPARENT, 9));
-            reconnect.setStateListAnimator(null);
-            LinearLayout.LayoutParams reconnectSpace = new LinearLayout.LayoutParams(-1, -2);
-            reconnectSpace.topMargin = dp(7);
-            panel.addView(reconnect, reconnectSpace);
-        }
+        Button reconnect = button("重新连接",false,view -> returnToPairing());
+        reconnect.setTextColor(HOME_ACCENT);
+        reconnect.setBackground(homeRipple(Color.TRANSPARENT,9));
+        reconnect.setStateListAnimator(null);
+        appendSpace(panel,reconnect,7,-2);
         ScrollView scroll = new ScrollView(this);
         scroll.addView(panel, new ScrollView.LayoutParams(-1, -2));
         screen.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        setContentView(screen);
+    }
+
+    private void showEndedShare(boolean ended,String session) {
+        LinearLayout screen = column();
+        screen.setBackgroundColor(PhoneHostView.SURFACE);
+        LinearLayout bar = toolbar("局域网分享",false,true);
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.app_icon);
+        logo.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        bar.addView(logo,0,new LinearLayout.LayoutParams(dp(32),dp(32)));
+        bar.getChildAt(1).setPadding(dp(10),0,0,0);
+        screen.addView(bar,new LinearLayout.LayoutParams(-1,-2));
+        addHomeDivider(screen);
+
+        LinearLayout card = column();
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.setPadding(dp(18),dp(22),dp(18),dp(22));
+        card.setBackground(homeOutline(HOME_LINE,18));
+        card.setElevation(dp(2));
+        ImageView state = new ImageView(this);
+        state.setImageResource(R.drawable.ic_share_ended);
+        state.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        state.setBackground(background(0xffe7efff,12));
+        state.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        card.addView(state,new LinearLayout.LayoutParams(dp(53),dp(48)));
+        TextView title = text(ended ? "对方已结束分享" : "连接码已失效",20,true);
+        title.setGravity(Gravity.CENTER);
+        if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
+        appendSpace(card,title,13,-2);
+        Button join = homeControl("返回加入分享",0,true,view -> exitGuest(session));
+        join.setMinimumWidth(dp(156));
+        join.setBackground(homeRipple(HOME_ACCENT,10));
+        LinearLayout.LayoutParams joinSpace = new LinearLayout.LayoutParams(-2,dp(46));
+        joinSpace.topMargin = dp(16);
+        card.addView(join,joinSpace);
+
+        FrameLayout body = new FrameLayout(this);
+        body.setPadding(dp(18),dp(18),dp(18),dp(34));
+        int width = Math.min(dp(420),getResources().getDisplayMetrics().widthPixels - dp(36));
+        body.addView(card,new FrameLayout.LayoutParams(width,-2,Gravity.CENTER));
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.addView(body,new ScrollView.LayoutParams(-1,-2));
+        screen.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         setContentView(screen);
     }
 

@@ -56,6 +56,7 @@ final class PhoneHostView extends LinearLayout {
     private static final int MUTED = 0xff51616e;
     private static final int RULE = 0xffd9e0e5;
     private static final int END_SHARE = 0xff963e40;
+    private static final Typeface MEDIUM = Typeface.create("sans-serif-medium",Typeface.NORMAL);
     private final PhoneShareServer share;
     private final Runnable leave;
     private final Runnable end;
@@ -475,31 +476,35 @@ final class PhoneHostView extends LinearLayout {
             }
             LinearLayout row = new LinearLayout(getContext());
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(8), dp(6), dp(8), dp(6));
+            row.setMinimumHeight(dp(32));
+            row.setPadding(dp(8), dp(4), dp(8), dp(4));
             ImageView icon = new ImageView(getContext());
             icon.setImageResource("computer".equals(peer.kind) ? R.drawable.ic_peer_monitor :
                     "browser".equals(peer.kind) ? R.drawable.ic_share_devices : R.drawable.ic_peer_phone);
             icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
             icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            row.addView(icon, new LayoutParams(dp(24), dp(24)));
-            LinearLayout detail = new LinearLayout(getContext());
-            detail.setOrientation(VERTICAL);
-            detail.setPadding(dp(12), 0, 0, 0);
-            TextView name = label(peer.name,15,true);
+            row.addView(icon, new LayoutParams(dp(18), dp(18)));
+            TextView name = label(peer.name,13,false);
+            name.setTypeface(MEDIUM);
             name.setSingleLine(true);
             name.setEllipsize(TextUtils.TruncateAt.END);
-            detail.addView(name);
-            TextView kind = label(deviceKind(peer.kind),12,false);
+            LayoutParams nameSpace = new LayoutParams(0,-2,1);
+            nameSpace.setMarginStart(dp(8));
+            nameSpace.setMarginEnd(dp(8));
+            row.addView(name,nameSpace);
+            TextView kind = label(deviceKind(peer.kind),11,false);
             kind.setTextColor(MUTED);
-            detail.addView(kind);
-            row.addView(detail, new LayoutParams(0, -2, 1));
+            kind.setSingleLine(true);
+            kind.setEllipsize(TextUtils.TruncateAt.END);
+            kind.setMaxWidth(dp(105));
+            row.addView(kind,new LayoutParams(-2,-2));
             if (android.os.Build.VERSION.SDK_INT >= 26) row.setTooltipText(peer.name + " · " + peer.ip);
             list.addView(row, new LayoutParams(-1, -2));
         }
         deviceScroll.removeAllViews();
         deviceScroll.addView(list, new ScrollView.LayoutParams(-1, -2));
         ViewGroup.LayoutParams size = deviceScroll.getLayoutParams();
-        size.height = peers.size() > 3 ? dp(156) : LayoutParams.WRAP_CONTENT;
+        size.height = peers.size() > 3 ? dp(132) : LayoutParams.WRAP_CONTENT;
         deviceScroll.setLayoutParams(size);
     }
 
@@ -619,8 +624,9 @@ final class PhoneHostView extends LinearLayout {
         LinearLayout content = new LinearLayout(getContext());
         content.setOrientation(VERTICAL);
         content.setPadding(dp(6),dp(9),dp(6),dp(5));
-        TextView heading = label("已加入本机分享的设备",11,false);
-        heading.setTextColor(MUTED);
+        TextView heading = label("已加入本机分享的设备",13,false);
+        heading.setTextColor(ACCENT);
+        heading.setTypeface(MEDIUM);
         heading.setPadding(dp(8),0,dp(8),dp(2));
         if (android.os.Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
         content.addView(heading,new LayoutParams(-1,-2));
@@ -640,14 +646,23 @@ final class PhoneHostView extends LinearLayout {
                 () -> withQr(this::showConnectionCode)),new LayoutParams(-1,-2));
         content.addView(connectionMenuItem("附近设备直连",R.drawable.ic_share_devices,false,
                 this::showNearbyConnection),new LayoutParams(-1,-2));
-        content.addView(connectionMenuItem("结束分享",R.drawable.ic_share_end,true,end),new LayoutParams(-1,-2));
+        FrameLayout endRow = new FrameLayout(getContext());
+        endRow.addView(connectionMenuItem("结束分享",R.drawable.ic_share_end,true,end),
+                new FrameLayout.LayoutParams(-1,-2));
+        View endDivider = new View(getContext());
+        endDivider.setBackgroundColor(RULE);
+        FrameLayout.LayoutParams endDividerSpace = new FrameLayout.LayoutParams(-1,dp(1),Gravity.TOP);
+        endDividerSpace.leftMargin = dp(4);
+        endDividerSpace.rightMargin = dp(4);
+        endRow.addView(endDivider,endDividerSpace);
+        content.addView(endRow,new LayoutParams(-1,-2));
 
         ScrollView windowContent = new ScrollView(getContext());
         windowContent.addView(content,new ScrollView.LayoutParams(-1,-2));
         int width = Math.min(dp(252),getWidth() - dp(24));
         PopupWindow menu = new PopupWindow(windowContent,width,LayoutParams.WRAP_CONTENT,true);
         menu.setBackgroundDrawable(block(Color.WHITE,15,true));
-        menu.setElevation(dp(14));
+        menu.setElevation(dp(7));
         menu.setOutsideTouchable(true);
         menu.setInputMethodMode(PopupWindow.INPUT_METHOD_NOT_NEEDED);
         menu.setOnDismissListener(() -> {
@@ -669,7 +684,7 @@ final class PhoneHostView extends LinearLayout {
         item.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         item.setPadding(dp(8),0,dp(8),0);
         item.setTextColor(color);
-        item.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+        item.setTypeface(ending ? Typeface.DEFAULT_BOLD : MEDIUM);
         item.setBackground(new RippleDrawable(ColorStateList.valueOf(0x15233d52),null,block(Color.WHITE,8,false)));
         item.setCompoundDrawablePadding(dp(11));
         item.setCompoundDrawablesRelative(menuIcon(glyph,20,color),null,

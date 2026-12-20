@@ -170,6 +170,18 @@ final class PhoneShareServer implements AutoCloseable {
         return messageSenders.get(owner);
     }
 
+    private static String defaultPeerName(String kind, int sender) {
+        String type;
+        switch (kind) {
+            case "computer": type = "电脑"; break;
+            case "android-app":
+            case "android-web": type = "安卓手机"; break;
+            case "ios": type = "iOS 设备"; break;
+            default: type = "设备"; break;
+        }
+        return String.format(java.util.Locale.ROOT,"%s %02d",type,sender);
+    }
+
     private synchronized void recordPeer(Uri request, String ip, String userAgent,PeerIdentity securePeer) {
         if (!active) return;
         String client = request.getQueryParameter("client");
@@ -182,7 +194,7 @@ final class PhoneShareServer implements AutoCloseable {
             String owner = securePeer == null ? "client:" + client : "native:" + securePeer.id;
             int sender = senderNumber(owner);
             String name = validNickname(nickname) ? nickname.trim() : "";
-            if (name.isEmpty()) name = String.format(java.util.Locale.ROOT,"设备 %02d",sender);
+            if (name.isEmpty()) name = defaultPeerName(kind,sender);
             peers.remove("legacy:" + ip);
             peers.put(owner,new Peer(name,ip,kind));
         } else {

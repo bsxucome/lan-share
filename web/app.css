@@ -199,8 +199,8 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
 .workspace-tabs .tabs button { min-height: 42px; font-size: 1rem; padding-inline: 2px; }
 .workspace-tabs .tabs button + button { margin-left: 20px; }
 .workspace-tabs > .icon-button { height: 38px; min-height: 38px; border-color: var(--line); }
-.message-tab-label { position: relative; }
-.message-unread {
+.tab-badge-label { position: relative; }
+.tab-unread {
   position: absolute; inset-block-start: -9px; inset-inline-start: calc(100% - 5px);
   display: grid; place-items: center; min-inline-size: 16px; block-size: 16px; padding-inline: 4px;
   border-radius: 999px; background: #ce2639; color: #fff; font-size: .625rem; font-weight: 700;
@@ -276,10 +276,6 @@ html.message-mode, html.message-mode body { height: 100%; overflow: hidden; }
 .tabs button[aria-pressed="true"]::after {
   content: ""; position: absolute; bottom: -1px; left: 2px; right: 2px; height: 2px;
   border-radius: 2px; background: var(--accent);
-}
-.count {
-  display: inline-grid; place-items: center; min-width: 18px; padding: 0 4px; margin-left: 4px; border-radius: 8px;
-  background: var(--soft); color: var(--accent); font-size: .75rem; font-variant-numeric: tabular-nums;
 }
 .mobile-transfers { padding: 8px 11px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); box-shadow: var(--shadow); }
 .mobile-transfers .record:first-child { border-top: 0; }

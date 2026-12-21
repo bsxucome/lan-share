@@ -73,6 +73,8 @@ final class PhoneHostView extends LinearLayout {
     private String messageDraft = "";
     private Button messageTab;
     private TextView messageBadge;
+    private Button receiveTab;
+    private TextView receiveBadge;
     private ScrollView messageScroll;
     private int largestHeight;
     private NearbyGuide waitingGuide;
@@ -145,7 +147,10 @@ final class PhoneHostView extends LinearLayout {
     }
 
     private void update() {
-        if (!waiting && messaging && getWindowVisibility() == VISIBLE) share.markHostMessagesRead();
+        if (!waiting && getWindowVisibility() == VISIBLE) {
+            if (messaging) share.markHostMessagesRead();
+            else if (!sending) share.markHostFilesRead();
+        }
         if (waiting && share.linked()) showTransfers();
         if (waiting) {
             if (waitingGuide.isShown()) waitingGuide.refresh();
@@ -155,7 +160,7 @@ final class PhoneHostView extends LinearLayout {
             if (connectionMenu != null) updateDeviceList(peers);
             if (shareGuide != null && shareGuide.isShown()) shareGuide.refresh();
             updateRows();
-            styleMessageTab();
+            styleTabBadges();
         }
         updates.postDelayed(tick, 650);
     }
@@ -550,25 +555,13 @@ final class PhoneHostView extends LinearLayout {
         tabs.setGravity(Gravity.CENTER_VERTICAL);
         tabs.setPadding(dp(12),0,dp(12),0);
         tabs.setBackgroundColor(Color.WHITE);
-        addTab(tabs,"接收",!sending && !messaging,() -> { messaging = false; sending = false; showTransfers(); });
+        receiveTab = addTab(tabs,"接收",!sending && !messaging,() -> { messaging = false; sending = false; showTransfers(); });
         addTab(tabs,"发送",sending && !messaging,() -> { messaging = false; sending = true; showTransfers(); });
         messageTab = addTab(tabs,"消息",messaging,() -> { messaging = true; share.markHostMessagesRead(); showTransfers(); });
-        FrameLayout messageTabFrame = (FrameLayout) messageTab.getParent();
-        messageBadge = label("",10,true);
-        messageBadge.setTextColor(Color.WHITE);
-        messageBadge.setGravity(Gravity.CENTER);
-        messageBadge.setSingleLine(true);
-        messageBadge.setIncludeFontPadding(false);
-        messageBadge.setMinimumWidth(dp(16));
-        messageBadge.setMinimumHeight(dp(16));
-        messageBadge.setPadding(dp(4),0,dp(4),0);
-        messageBadge.setBackground(block(0xffce2639,20,false));
-        messageBadge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        FrameLayout.LayoutParams badgeSpace = new FrameLayout.LayoutParams(-2,-2,Gravity.TOP | Gravity.END);
-        badgeSpace.topMargin = dp(4);
-        badgeSpace.setMarginEnd(dp(3));
-        messageTabFrame.addView(messageBadge,badgeSpace);
-        styleMessageTab();
+        receiveBadge = addTabBadge(receiveTab);
+        messageBadge = addTabBadge(messageTab);
+        if (!sending && !messaging && getWindowVisibility() == VISIBLE) share.markHostFilesRead();
+        styleTabBadges();
         connectionButton=button("",false,this::showConnectionMenu);
         connectionButton.setTextSize(13);
         connectionButton.setSingleLine(true);
@@ -826,14 +819,35 @@ final class PhoneHostView extends LinearLayout {
         }
     }
 
-    private void styleMessageTab() {
-        if (messageTab == null) return;
-        int unread = share.unreadHostMessages();
-        messageBadge.setVisibility(unread > 0 ? VISIBLE : GONE);
+    private TextView addTabBadge(Button tab) {
+        TextView badge = label("",10,true);
+        badge.setTextColor(Color.WHITE);
+        badge.setGravity(Gravity.CENTER);
+        badge.setSingleLine(true);
+        badge.setIncludeFontPadding(false);
+        badge.setMinimumWidth(dp(16));
+        badge.setMinimumHeight(dp(16));
+        badge.setPadding(dp(4),0,dp(4),0);
+        badge.setBackground(block(0xffce2639,20,false));
+        badge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        FrameLayout.LayoutParams badgeSpace = new FrameLayout.LayoutParams(-2,-2,Gravity.TOP | Gravity.END);
+        badgeSpace.topMargin = dp(4);
+        badgeSpace.setMarginEnd(dp(3));
+        ((FrameLayout) tab.getParent()).addView(badge,badgeSpace);
+        return badge;
+    }
+
+    private void styleTabBadges() {
+        styleTabBadge(receiveTab,receiveBadge,share.unreadHostFiles(),"接收"," 个新接收文件");
+        styleTabBadge(messageTab,messageBadge,share.unreadHostMessages(),"消息"," 条未读消息");
+    }
+
+    private void styleTabBadge(Button tab,TextView badge,int unread,String title,String descriptionSuffix) {
+        badge.setVisibility(unread > 0 ? VISIBLE : GONE);
         String count = unread > 99 ? "99+" : Integer.toString(unread);
-        if (!count.contentEquals(messageBadge.getText())) messageBadge.setText(count);
-        String description = unread > 0 ? "消息，" + unread + " 条未读消息" : "消息";
-        if (!description.equals(messageTab.getContentDescription())) messageTab.setContentDescription(description);
+        if (!count.contentEquals(badge.getText())) badge.setText(count);
+        String description = unread > 0 ? title + "，" + unread + descriptionSuffix : title;
+        if (!description.equals(tab.getContentDescription())) tab.setContentDescription(description);
     }
 
     private void showMessageComposer() {

@@ -55,6 +55,7 @@ final class PhoneShareServer implements AutoCloseable {
     private final Map<String, Entry> uploads = new LinkedHashMap<>();
     private final Map<String, Message> messages = new LinkedHashMap<>();
     private int unreadHostMessages;
+    private int unreadHostFiles;
     private final Map<String, Integer> messageSenders = new LinkedHashMap<>();
     private final Map<String, Peer> peers = new LinkedHashMap<>();
     private int nextMessageSender = 1;
@@ -223,6 +224,10 @@ final class PhoneShareServer implements AutoCloseable {
     synchronized int unreadHostMessages() { return unreadHostMessages; }
 
     synchronized void markHostMessagesRead() { unreadHostMessages = 0; }
+
+    synchronized int unreadHostFiles() { return unreadHostFiles; }
+
+    synchronized void markHostFilesRead() { unreadHostFiles = 0; }
 
     static String nickname(Context context) {
         return context.getSharedPreferences("message-identity", Context.MODE_PRIVATE).getString("nickname", "");
@@ -427,6 +432,7 @@ final class PhoneShareServer implements AutoCloseable {
         entry = new Entry(name, size, false, null, File.createTempFile("sharing-", ".part", app.getCacheDir()));
         uploads.put(identity, entry);
         files.put(entry.id, entry);
+        unreadHostFiles++;
         return entry;
     }
 

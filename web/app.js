@@ -125,7 +125,10 @@
   let messageAttempt = null;
   let messageSending = false;
   let readMessageIds = new Set();
+  let joinedMessageCount = 0;
   let unreadMessages = 0;
+  let readFileIds = new Set();
+  let unreadFiles = 0;
   const nativeIdentity = navigator.userAgent.match(/LanShareDeviceId\/([a-f0-9]{24})\b/);
   const messageClient = nativeIdentity?.[1] || (/^[a-f0-9]{24}$/.test(browserKey) ? browserKey : clientKey);
   const deviceKind = android ? "android-app" : /Android/i.test(navigator.userAgent) ? "android-web" : /iPhone|iPad|iPod/i.test(navigator.userAgent) ? "ios" : /Windows|Macintosh|Linux/i.test(navigator.userAgent) ? "computer" : "browser";
@@ -337,9 +340,9 @@
     field.querySelector(".network-symbol").innerHTML = icon(networkGlyph(selected.dataset.name));
   }
 
-  function messageTab() {
-    const badge = unreadMessages ? `<span class="message-unread" role="img" aria-label="${unreadMessages} 条未读消息">${unreadMessages > 99 ? "99+" : unreadMessages}</span>` : "";
-    return button(`<span class="message-tab-label">消息${badge}</span>`,"tab", {value:"messages",pressed:tab === "messages"});
+  function unreadTab(label, value, count, description) {
+    const badge = count ? `<span class="tab-unread ${value === "messages" ? "message-unread" : "receive-unread"}" role="img" aria-label="${count} ${description}">${count > 99 ? "99+" : count}</span>` : "";
+    return button(`<span class="tab-badge-label">${label}${badge}</span>`,"tab", {value,pressed:value === "records" ? tab !== "messages" : tab === value});
   }
 
   function messageRows() {
@@ -378,30 +381,46 @@
   function syncMessageSession(state) {
     const key = state.active ? (mobile ? prefix : state.shareId || state.url) : "";
     if (key === textSession) return;
+    if (!key) {
+      try { sessionStorage.removeItem("lan-share-read-messages"); } catch {}
+    }
     textSession = key;
     messageList = [];
     messageDraft = "";
     messageAttempt = null;
     messageSending = false;
     readMessageIds = new Set();
+    // The first state response records the join boundary before fetching the message history.
+    joinedMessageCount = mobile && Number.isSafeInteger(state.messageCount) ? state.messageCount : 0;
     unreadMessages = 0;
+    readFileIds = new Set();
+    unreadFiles = 0;
     if (key) {
-      try {
-        const checkpoint = JSON.parse(sessionStorage.getItem("lan-share-read-messages"));
-        if (checkpoint?.key === key && Array.isArray(checkpoint.ids)) readMessageIds = new Set(checkpoint.ids);
-      } catch {}
+      let checkpoint;
+      try { checkpoint = JSON.parse(sessionStorage.getItem("lan-share-read-messages")); } catch {}
+      if (checkpoint?.key === key) {
+        if (Array.isArray(checkpoint.ids)) readMessageIds = new Set(checkpoint.ids);
+        joinedMessageCount = Number.isSafeInteger(checkpoint.joinedMessageCount) ? checkpoint.joinedMessageCount : 0;
+        if (Array.isArray(checkpoint.fileIds)) readFileIds = new Set(checkpoint.fileIds);
+      } else if (mobile) {
+        for (const file of state.files) if (file.kind === "out") readFileIds.add(file.id);
+      }
+      saveReadCheckpoint();
     }
     if (tab === "messages") tab = mobile ? "receive" : "records";
+  }
+
+  function saveReadCheckpoint() {
+    if (!textSession) return;
+    try { sessionStorage.setItem("lan-share-read-messages", JSON.stringify({key:textSession, ids:[...readMessageIds], joinedMessageCount, fileIds:[...readFileIds]})); }
+    catch {}
   }
 
   function markMessagesRead() {
     unreadMessages = 0;
     const previousCount = readMessageIds.size;
     for (const message of messageList) if (!message.own) readMessageIds.add(message.id);
-    if (textSession && readMessageIds.size !== previousCount) {
-      try { sessionStorage.setItem("lan-share-read-messages", JSON.stringify({key:textSession, ids:[...readMessageIds]})); }
-      catch {}
-    }
+    if (readMessageIds.size !== previousCount) saveReadCheckpoint();
   }
 
   async function refreshMessages(state) {
@@ -411,7 +430,22 @@
     if (!current.active || key !== textSession || !Array.isArray(messages)) return;
     messageList = messages;
     if (tab === "messages" && !document.hidden && settingsPage.hidden) markMessagesRead();
-    else unreadMessages = new Set(messages.filter(message => !message.own && !readMessageIds.has(message.id)).map(message => message.id)).size;
+    else unreadMessages = messages.slice(joinedMessageCount).filter(message => !message.own && !readMessageIds.has(message.id)).length;
+  }
+
+  function receiveTabActive() { return mobile ? tab === "receive" : tab !== "messages"; }
+
+  function markReceivedFilesRead() {
+    unreadFiles = 0;
+    const previousCount = readFileIds.size;
+    for (const file of current.files) if (file.kind === (mobile ? "out" : "in")) readFileIds.add(file.id);
+    if (readFileIds.size !== previousCount) saveReadCheckpoint();
+  }
+
+  function refreshReceivedFiles() {
+    if (!current.active) return;
+    if (receiveTabActive() && !document.hidden && settingsPage.hidden) markReceivedFilesRead();
+    else unreadFiles = current.files.filter(file => file.kind === (mobile ? "out" : "in") && !readFileIds.has(file.id)).length;
   }
 
   function messageFeedback(text) {
@@ -734,6 +768,7 @@
     trustManagement = false;
     host.hidden = false;
     if (tab === "messages") markMessagesRead();
+    else if (receiveTabActive()) markReceivedFilesRead();
     render();
     resizeMessageEditor(host.querySelector("#message-text"));
     const list = host.querySelector(".message-list");
@@ -814,7 +849,7 @@
         </aside>
         <section class="transfer-board" aria-label="传输记录与消息">
           <div class="workspace-tabs"><div class="tabs" role="group" aria-label="桌面端功能">
-            ${button("传输记录","tab",{value:"records",pressed:tab !== "messages"})}${messageTab()}
+            ${unreadTab("传输记录","records",unreadFiles,"个新接收文件")}${unreadTab("消息","messages",unreadMessages,"条未读消息")}
           </div>${tab !== "messages" ? button("接收目录","folder",{type:"quiet",glyph:"folder",iconOnly:true}) : button("昵称","nickname",{type:"quiet nickname-button"})}</div>
           ${tab === "messages" ? messageView() : historyGroup("receive","接收",files.filter(file => file.kind === "in")) + historyGroup("send","发送",files.filter(file => file.kind !== "in"))}
         </section>
@@ -848,16 +883,15 @@
     const receive = tab === "receive";
     const files = current.files.filter(file => file.kind === (receive ? "out" : "in"));
     const pending = current.files.filter(wantedDownload);
-    const badge = pending.length ? `<span class="count" aria-label="${pending.length} 个待接收">${pending.length}</span>` : "";
     const downloads = desktopGuest ? button("接收目录","join-folder",{type:"quiet",glyph:"folder",iconOnly:true}) :
       !android || nativeDownloads ? button("下载记录","downloads",{type:"quiet",glyph:"folder",iconOnly:true}) : "";
     const desktopExit = desktopGuest ? button("退出分享","guest-leave",{type:"guest-header-leave",glyph:"end"}) : "";
     const initialTools = desktopGuest ? `<div class="guest-header-tools">${downloads}${desktopExit}</div>` : downloads;
     const header = receivedState && (!terminal || current.files.length) ? `<header class="phone-toolbar"><div class="phone-toolbar-inner">
       <div class="tabs" role="group" aria-label="收发文件">
-        ${button("接收" + badge,"tab",{value:"receive",pressed:receive})}
+        ${unreadTab("接收","receive",unreadFiles,"个新接收文件")}
         ${button("发送","tab",{value:"send",pressed:tab === "send"})}
-        ${Number.isSafeInteger(current.messageCount) ? messageTab() : ""}
+        ${Number.isSafeInteger(current.messageCount) ? unreadTab("消息","messages",unreadMessages,"条未读消息") : ""}
       </div>
       <div class="session-tools">${guestControls(receive ? downloads : "")}</div>
     </div></header>` : `<header class="chrome"><div class="chrome-inner">${appTitle}${initialTools}</div></header>`;
@@ -930,7 +964,7 @@
   function render() {
     const next = JSON.stringify([receivedState, terminal, sessionEnded, guestLeft, networkDown, current.active, current.linked, current.url, current.peer, current.hostName, current.devices,
       current.addresses, current.canUpdate, availableUpdate?.latest, qrOpen, tab, choosingNative, [...downloadClicks.keys()], [...nativeSentFiles], [...desktopReceived],
-      current.messageCount, messageList.map(message => message.id), unreadMessages, messageSending, messageNickname,
+      current.messageCount, messageList.map(message => message.id), unreadMessages, unreadFiles, messageSending, messageNickname,
       current.discovery, current.nickname, current.qrAvailable, joinOptionsOpen, discoveryGuideOpen, joiningPage, joinSearching, joinAddressOpen, joinAddressError, joinAddressSending,
       current.files.map(({offset, ...file}) => file), [...jobByKey.values()].map(job => job.id)]);
     if (next !== signature) {
@@ -1023,6 +1057,7 @@
       receivedState = true;
       networkDown = false;
       syncMessageSession(next);
+      refreshReceivedFiles();
       try { await refreshMessages(next); } catch (error) { /* Retry message retrieval with the next state poll. */ }
       if (mobile && !next.active) {
         sessionEnded = terminal = true;
@@ -1548,6 +1583,7 @@
       case "tab":
         tab = value;
         if (tab === "messages") markMessagesRead();
+        else if (receiveTabActive()) markReceivedFilesRead();
         return render();
       case "message-send":
         return sendText();
@@ -1733,7 +1769,10 @@
   setInterval(() => { void poll(); }, 800);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
-      if (settingsPage.hidden && tab === "messages" && unreadMessages) { markMessagesRead(); render(); }
+      if (settingsPage.hidden) {
+        if (tab === "messages" && unreadMessages) { markMessagesRead(); render(); }
+        else if (receiveTabActive() && unreadFiles) { markReceivedFilesRead(); render(); }
+      }
       void poll();
     }
   });

@@ -23,6 +23,7 @@ import android.graphics.SweepGradient;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.hardware.Camera;
@@ -44,7 +45,9 @@ import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.text.style.ForegroundColorSpan;
 import android.text.style.ImageSpan;
+import android.text.style.RelativeSizeSpan;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.SurfaceHolder;
@@ -73,6 +76,7 @@ import android.widget.PopupWindow;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 import com.google.zxing.BarcodeFormat;
@@ -169,7 +173,10 @@ public final class MainActivity extends Activity {
         @Override public void run() { updateDiscovery(); discoveryHandler.postDelayed(this,1300); }
     };
     private Button manageTrusted, manageBlocked;
+    private View trustedUnderline, blockedUnderline;
     private LinearLayout joinRoot, joinRows, managerRows, managerRoot;
+    private LinearLayout managerSearchBar;
+    private PopupWindow managerMenu;
     private FrameLayout joinBody;
     private Button joinScan, joinAddressButton;
     private static final long JOIN_SEARCH_MILLIS = 3800;
@@ -366,6 +373,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showHome() {
+        dismissManagerMenu();
         managerRoot = null;
         settingsRoot = null;
         joinRoot = null;
@@ -423,6 +431,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showSettings() {
+        dismissManagerMenu();
         managerRoot = null;
         LinearLayout screen = column();
         screen.setBackgroundColor(PhoneHostView.SURFACE);
@@ -626,15 +635,23 @@ public final class MainActivity extends Activity {
         if(state==null)return;
         JSONArray trusted=state.optJSONArray("trusted"),blocked=state.optJSONArray("blocked");
         if(managerRoot!=null&&managerRoot.isShown()){
-            updateText(manageTrusted,"已信任 "+trusted.length());updateText(manageBlocked,"已屏蔽 "+blocked.length());
-            for(Button tab:new Button[]{manageTrusted,manageBlocked}){
-                boolean selected=tab==manageTrusted?"trusted".equals(managerTab):"blocked".equals(managerTab);
-                if(tab.isSelected()!=selected){tab.setSelected(selected);tab.setTextColor(selected?PhoneHostView.ACCENT:HOME_MUTED);
-                    tab.setBackground(homeRipple(selected?0xffe7edf1:Color.TRANSPARENT,8));}
+            boolean showingBlocked = "blocked".equals(managerTab);
+            updateManagerTab(manageTrusted, trustedUnderline, "已信任", trusted.length(), !showingBlocked);
+            updateManagerTab(manageBlocked, blockedUnderline, "已屏蔽", blocked.length(), showingBlocked);
+            JSONArray list = showingBlocked ? blocked : trusted;
+            int searchVisibility = list.length() == 0 ? View.GONE : View.VISIBLE;
+            if (managerSearchBar.getVisibility() != searchVisibility) {
+                managerSearchBar.setVisibility(searchVisibility);
+                if (searchVisibility == View.GONE) {
+                    hideManagerKeyboard();
+                    managerSearch.setText("");
+                }
             }
-            JSONArray list="blocked".equals(managerTab)?blocked:trusted;
             String search=managerSearch.getText().toString(),signature=managerTab+list.toString()+search;
-            if(!signature.equals(managerSignature)){managerSignature=signature;renderDeviceRows(managerRows,list,search,"blocked".equals(managerTab));}
+            if (!signature.equals(managerSignature) && managerMenu == null) {
+                managerSignature = signature;
+                renderDeviceRows(managerRows, list, search, showingBlocked);
+            }
         }
         JSONObject pending=state.optJSONObject("pairing");
         if(pending==null){if(verifySheet!=null){shownPair="";verifySheet.dialog.dismiss();verifySheet=null;}return;}
@@ -822,53 +839,282 @@ public final class MainActivity extends Activity {
         return row;
     }
 
-    private void renderDeviceRows(LinearLayout container,JSONArray devices,String search,boolean blocked){
-        container.removeAllViews();String query=search.toLowerCase(Locale.ROOT).trim();
-        for(int i=0;i<devices.length();i++){
-            JSONObject device=devices.optJSONObject(i);if(device==null)continue;
-            String id=device.optString("id"),name=device.optString("name"),ip=device.optString("ip");
-            if(!(name+" "+ip).toLowerCase(Locale.ROOT).contains(query))continue;
-            if(container.getChildCount()>0)addHomeDivider(container);
-            LinearLayout row=deviceRow(device,ip);
-            Button revoke=homeControl(blocked?"解除屏蔽":"取消信任",0,false,view->{discovery.manage(id,blocked?"unblock":"revoke");updateDiscovery();});
-            revoke.setTextSize(12);
-            revoke.setPadding(dp(7),0,dp(7),0);
-            row.addView(revoke,new LinearLayout.LayoutParams(-2,dp(38)));
-            if(!blocked){
-                Button block=button("屏蔽",false,view->{discovery.manage(id,"block");updateDiscovery();});
-                block.setTextColor(HOME_MUTED);
-                block.setBackground(homeRipple(Color.TRANSPARENT,8));
-                block.setPadding(dp(5),0,dp(5),0);
-                block.setTextSize(12);
-                row.addView(block,new LinearLayout.LayoutParams(-2,dp(38)));
-            }
-            container.addView(row,new LinearLayout.LayoutParams(-1,-2));
+    private void updateManagerTab(Button tab, View underline, String title, int count, boolean selected) {
+        String label = title + " " + count;
+        if (!label.contentEquals(tab.getText())) {
+            SpannableString styled = new SpannableString(label);
+            styled.setSpan(new RelativeSizeSpan(0.8f), title.length() + 1, label.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            tab.setText(styled);
         }
-        if(container.getChildCount()==0){
-            TextView empty=text("暂无设备",13,false);
-            empty.setTextColor(HOME_MUTED);
-            empty.setGravity(Gravity.CENTER);
-            empty.setPadding(0,dp(17),0,dp(17));
-            container.addView(empty,new LinearLayout.LayoutParams(-1,-2));
+        tab.setSelected(selected);
+        tab.setTextColor(selected ? PhoneHostView.INK : HOME_MUTED);
+        tab.setTypeface(Typeface.create(selected ? "sans-serif-medium" : "sans-serif", Typeface.NORMAL));
+        underline.setVisibility(selected ? View.VISIBLE : View.INVISIBLE);
+    }
+
+    private void hideManagerKeyboard() {
+        if (managerSearch == null) return;
+        InputMethodManager keyboard = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        keyboard.hideSoftInputFromWindow(managerSearch.getWindowToken(), 0);
+        managerSearch.clearFocus();
+    }
+
+    private void selectManagerTab(String tab) {
+        if (tab.equals(managerTab)) return;
+        dismissManagerMenu();
+        managerTab = tab;
+        managerSignature = "";
+        hideManagerKeyboard();
+        managerSearch.setText("");
+        updateDiscovery();
+    }
+
+    private void renderDeviceRows(LinearLayout container, JSONArray devices, String search, boolean blocked) {
+        container.removeAllViews();
+        String query = search.toLowerCase(Locale.ROOT).trim();
+        List<JSONObject> matches = new ArrayList<>();
+        for (int i = 0; i < devices.length(); i++) {
+            JSONObject device = devices.optJSONObject(i);
+            if (device != null && (device.optString("name") + " " + device.optString("ip")).toLowerCase(Locale.ROOT).contains(query)) {
+                matches.add(device);
+            }
+        }
+        if (matches.isEmpty()) {
+            container.setBackgroundColor(Color.TRANSPARENT);
+            container.setPadding(0, 0, 0, 0);
+            container.addView(managerEmptyState(devices.length() > 0, blocked), new LinearLayout.LayoutParams(-1, -2));
+            return;
+        }
+        container.setBackground(homeOutline(HOME_LINE, 15));
+        container.setPadding(dp(12), 0, dp(12), 0);
+        for (JSONObject device : matches) {
+            if (container.getChildCount() > 0) addSettingsDivider(container);
+            container.addView(managerDeviceRow(device, blocked), new LinearLayout.LayoutParams(-1, -2));
         }
     }
-    private void showTrustManager(){
-        if(discovery==null){toast("自动发现暂不可用");return;}
+
+    private LinearLayout managerEmptyState(boolean filtered, boolean blocked) {
+        LinearLayout empty = column();
+        empty.setBackgroundColor(Color.TRANSPARENT);
+        empty.setGravity(Gravity.CENTER_HORIZONTAL);
+        empty.setPadding(dp(12), dp(39), dp(12), dp(20));
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(filtered ? R.drawable.ic_search_share : blocked ? R.drawable.ic_device_blocked : R.drawable.ic_device_trust);
+        icon.setColorFilter(0xff6b7d8c);
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        icon.setPadding(dp(13), dp(13), dp(13), dp(13));
+        icon.setBackground(background(0xffe7edf1, 17));
+        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        empty.addView(icon, new LinearLayout.LayoutParams(dp(52), dp(52)));
+        TextView title = text(filtered ? "未找到匹配设备" : blocked ? "暂无屏蔽设备" : "暂无信任设备", 15, true);
+        title.setTextColor(PhoneHostView.INK);
+        title.setGravity(Gravity.CENTER);
+        appendSpace(empty, title, 13, -2);
+        TextView detail = text(filtered ? "试试其他设备名称或 IP 地址。" : blocked ? "屏蔽设备后，可在这里查看并解除屏蔽。" : "首次直连时勾选信任，设备将显示在这里。", 12, false);
+        detail.setTextColor(HOME_MUTED);
+        detail.setGravity(Gravity.CENTER);
+        detail.setMaxWidth(dp(246));
+        detail.setLineSpacing(dp(2), 1f);
+        LinearLayout.LayoutParams detailSpace = new LinearLayout.LayoutParams(-2, -2);
+        detailSpace.topMargin = dp(6);
+        empty.addView(detail, detailSpace);
+        return empty;
+    }
+
+    private LinearLayout managerDeviceRow(JSONObject device, boolean blocked) {
+        LinearLayout row = horizontal();
+        row.setMinimumHeight(dp(70));
+        row.setPadding(0, dp(12), 0, dp(12));
+        String id = device.optString("id"), name = device.optString("name"), ip = device.optString("ip");
+        ImageView mark = new ImageView(this);
+        mark.setImageResource("computer".equals(device.optString("kind")) ? R.drawable.ic_peer_monitor : R.drawable.ic_peer_phone);
+        mark.setColorFilter(PhoneHostView.ACCENT);
+        mark.setPadding(dp(9), dp(9), dp(9), dp(9));
+        mark.setBackground(background(0xffe7edf1, 11));
+        mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams iconSpace = new LinearLayout.LayoutParams(dp(40), dp(40));
+        iconSpace.setMarginEnd(dp(10));
+        row.addView(mark, iconSpace);
+
+        LinearLayout labels = column();
+        labels.setBackgroundColor(Color.TRANSPARENT);
+        TextView title = text(name, 15, true);
+        title.setTextColor(PhoneHostView.INK);
+        title.setMaxLines(2);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        labels.addView(title);
+        boolean online = device.optBoolean("online");
+        String status = online ? "● 在线" : "● 离线";
+        TextView detail = text(ip, 12, false);
+        detail.setTextColor(HOME_MUTED);
+        if (!blocked) {
+            SpannableString styled = new SpannableString(status + " · " + ip);
+            styled.setSpan(new RelativeSizeSpan(0.7f), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            styled.setSpan(new ForegroundColorSpan(online ? 0xff2b735d : 0xff8a9aaa), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            if (online) styled.setSpan(new ForegroundColorSpan(0xff2b735d), 2, status.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            detail.setText(styled);
+        }
+        appendSpace(labels, detail, 3, -2);
+        row.addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
+
+        if (blocked) {
+            Button unblock = homeControl("解除屏蔽", 0, false, view -> manageDevice(id, "unblock"));
+            unblock.setTextSize(12);
+            unblock.setPadding(dp(8), 0, dp(8), 0);
+            row.addView(unblock, new LinearLayout.LayoutParams(-2, dp(44)));
+        } else {
+            ImageButton more = new ImageButton(this);
+            more.setImageResource(R.drawable.ic_share_more);
+            more.setRotation(90f);
+            more.setColorFilter(HOME_MUTED);
+            more.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            more.setPadding(dp(10), dp(10), dp(10), dp(10));
+            more.setBackground(homeRipple(Color.TRANSPARENT, 9));
+            more.setContentDescription(name + "的更多操作");
+            more.setOnClickListener(view -> showManagerMenu(more, id));
+            row.addView(more, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        }
+        return row;
+    }
+
+    private void manageDevice(String id, String action) {
+        dismissManagerMenu();
+        discovery.manage(id, action);
+        updateDiscovery();
+    }
+
+    private void dismissManagerMenu() {
+        if (managerMenu != null) managerMenu.dismiss();
+    }
+
+    private void showManagerMenu(ImageButton anchor, String id) {
+        dismissManagerMenu();
+        LinearLayout options = column();
+        options.setBackgroundColor(Color.TRANSPARENT);
+        options.setPadding(dp(4), dp(4), dp(4), dp(4));
+        Button revoke = button("取消信任", false, view -> manageDevice(id, "revoke"));
+        Button block = button("屏蔽设备", false, view -> manageDevice(id, "block"));
+        for (Button item : new Button[]{revoke, block}) {
+            item.setTextColor(item == block ? 0xff963e40 : PhoneHostView.INK);
+            item.setTextSize(13);
+            item.setStateListAnimator(null);
+            item.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            item.setPadding(dp(12), 0, dp(10), 0);
+            item.setBackground(homeRipple(Color.TRANSPARENT, 8));
+            options.addView(item, new LinearLayout.LayoutParams(-1, dp(44)));
+        }
+        PopupWindow menu = new PopupWindow(options, dp(152), -2, true);
+        menu.setBackgroundDrawable(homeOutline(HOME_LINE, 12));
+        menu.setElevation(dp(8));
+        menu.setOutsideTouchable(true);
+        menu.setOnDismissListener(() -> {
+            if (managerMenu == menu) managerMenu = null;
+            anchor.setBackground(homeRipple(Color.TRANSPARENT, 9));
+        });
+        managerMenu = menu;
+        anchor.setBackground(homeRipple(0xffe7edf1, 9));
+        menu.showAsDropDown(anchor, 0, dp(3), Gravity.END);
+    }
+
+    private void showTrustManager() {
+        if (discovery == null) { toast("自动发现暂不可用"); return; }
         settingsRoot = null;
-        managerTab="trusted";managerSignature="";
-        LinearLayout root=column();root.setBackgroundColor(PhoneHostView.SURFACE);
+        managerTab = "trusted";
+        managerSignature = "";
+        LinearLayout root = column();
+        root.setBackgroundColor(PhoneHostView.SURFACE);
         root.addView(settingsHeader("设备管理", this::showSettings), new LinearLayout.LayoutParams(-1, dp(58)));
-        ScrollView scroll=new ScrollView(this);LinearLayout body=column();body.setBackgroundColor(PhoneHostView.SURFACE);body.setPadding(dp(18),dp(13),dp(18),dp(20));
-        CheckBox discoveryPreference=new CheckBox(this);
-        discoveryPreference.setText("附近设备直连开启后，允许信任设备在新设备发现到期后继续加入");
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        LinearLayout body = column();
+        body.setBackgroundColor(PhoneHostView.SURFACE);
+        body.setPadding(dp(16), dp(12), dp(16), dp(24));
+
+        LinearLayout preference = horizontal();
+        preference.setMinimumHeight(dp(88));
+        preference.setPadding(dp(14), dp(12), dp(12), dp(12));
+        preference.setBackground(homeOutline(HOME_LINE, 16));
+        LinearLayout preferenceLabels = column();
+        preferenceLabels.setBackgroundColor(Color.TRANSPARENT);
+        preferenceLabels.addView(text("信任设备自动发现", 15, true));
+        TextView summary = text("附近设备直连开启后，\n5 分钟发现期结束仍可加入。", 12, false);
+        summary.setTextColor(HOME_MUTED);
+        summary.setLineSpacing(dp(2), 1f);
+        appendSpace(preferenceLabels, summary, 5, -2);
+        preference.addView(preferenceLabels, new LinearLayout.LayoutParams(0, -2, 1));
+        Switch discoveryPreference = new Switch(this);
+        discoveryPreference.setShowText(false);
+        discoveryPreference.setSwitchMinWidth(dp(44));
+        discoveryPreference.setSplitTrack(false);
+        discoveryPreference.setThumbTintList(null);
+        discoveryPreference.setTrackTintList(null);
+        GradientDrawable onTrack = background(PhoneHostView.ACCENT, 13);
+        onTrack.setSize(dp(44), dp(26));
+        GradientDrawable offTrack = background(0xffc5cfd6, 13);
+        offTrack.setSize(dp(44), dp(26));
+        StateListDrawable track = new StateListDrawable();
+        track.addState(new int[]{android.R.attr.state_checked}, onTrack);
+        track.addState(new int[0], offTrack);
+        GradientDrawable thumb = background(Color.WHITE, 10);
+        thumb.setSize(dp(20), dp(20));
+        thumb.setStroke(dp(1), 0xffedf1f4);
+        discoveryPreference.setTrackDrawable(track);
+        discoveryPreference.setThumbDrawable(new InsetDrawable(thumb, dp(3)));
+        discoveryPreference.setContentDescription("信任设备自动发现");
         discoveryPreference.setChecked(!"hidden".equals(discovery.snapshot().optString("visibility")));
-        discoveryPreference.setOnCheckedChangeListener((control,enabled)->discovery.setTrustedDiscovery(enabled));
-        body.addView(discoveryPreference,new LinearLayout.LayoutParams(-1,dp(48)));
-        LinearLayout tabs=horizontal();manageTrusted=button("已信任",false,view->{managerTab="trusted";managerSignature="";updateDiscovery();});manageBlocked=button("已屏蔽",false,view->{managerTab="blocked";managerSignature="";updateDiscovery();});
-        for(Button item:new Button[]{manageTrusted,manageBlocked}){item.setBackground(homeRipple(Color.TRANSPARENT,8));item.setTextColor(INK);tabs.addView(item,new LinearLayout.LayoutParams(-2,dp(43)));}
-        appendSpace(body,tabs,15,-2);managerSearch=searchField("搜索设备",()->{managerSignature="";updateDiscovery();});appendSpace(body,managerSearch,5,dp(41));
-        managerRows=column();managerRows.setBackground(homeOutline(HOME_LINE,15));managerRows.setPadding(dp(9),0,dp(9),0);appendSpace(body,managerRows,11,-2);
-        scroll.addView(body,new ScrollView.LayoutParams(-1,-2));root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));managerRoot=root;setContentView(root);updateDiscovery();
+        discoveryPreference.setOnCheckedChangeListener((control, enabled) -> discovery.setTrustedDiscovery(enabled));
+        LinearLayout.LayoutParams switchSpace = new LinearLayout.LayoutParams(-2, dp(48));
+        switchSpace.setMarginStart(dp(12));
+        preference.addView(discoveryPreference, switchSpace);
+        body.addView(preference, new LinearLayout.LayoutParams(-1, -2));
+
+        LinearLayout tabs = horizontal();
+        manageTrusted = button("已信任", false, view -> selectManagerTab("trusted"));
+        manageBlocked = button("已屏蔽", false, view -> selectManagerTab("blocked"));
+        trustedUnderline = new View(this);
+        blockedUnderline = new View(this);
+        for (Button item : new Button[]{manageTrusted, manageBlocked}) {
+            item.setBackground(homeRipple(Color.TRANSPARENT, 8));
+            item.setStateListAnimator(null);
+            item.setMinWidth(0);
+            item.setTextSize(15);
+            item.setPadding(dp(2), 0, dp(2), 0);
+            FrameLayout tab = new FrameLayout(this);
+            tab.addView(item, new FrameLayout.LayoutParams(-2, -1));
+            View line = item == manageTrusted ? trustedUnderline : blockedUnderline;
+            line.setBackground(background(0xff2852ce, 2));
+            tab.addView(line, new FrameLayout.LayoutParams(dp(56), dp(3), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+            LinearLayout.LayoutParams tabSpace = new LinearLayout.LayoutParams(-2, dp(45));
+            if (item == manageBlocked) tabSpace.setMarginStart(dp(24));
+            tabs.addView(tab, tabSpace);
+        }
+        appendSpace(body, tabs, 22, -2);
+        addHomeDivider(body);
+
+        managerSearchBar = horizontal();
+        managerSearchBar.setMinimumHeight(dp(44));
+        managerSearchBar.setBackground(homeOutline(HOME_LINE, 11));
+        managerSearchBar.setPadding(dp(12), 0, dp(12), 0);
+        ImageView searchMark = new ImageView(this);
+        searchMark.setImageResource(R.drawable.ic_search_share);
+        searchMark.setColorFilter(HOME_MUTED);
+        searchMark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams searchIconSpace = new LinearLayout.LayoutParams(dp(18), dp(18));
+        searchIconSpace.setMarginEnd(dp(9));
+        managerSearchBar.addView(searchMark, searchIconSpace);
+        managerSearch = searchField("搜索设备", () -> { managerSignature = ""; updateDiscovery(); });
+        managerSearch.setBackgroundColor(Color.TRANSPARENT);
+        managerSearch.setPadding(0, 0, 0, 0);
+        managerSearch.setMinHeight(dp(44));
+        managerSearchBar.addView(managerSearch, new LinearLayout.LayoutParams(0, -2, 1));
+        appendSpace(body, managerSearchBar, 13, -2);
+        managerRows = column();
+        appendSpace(body, managerRows, 12, -2);
+        scroll.addView(body, new ScrollView.LayoutParams(-1, -2));
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        managerRoot = root;
+        setContentView(root);
+        updateDiscovery();
     }
     private void showVerification(JSONObject pending) {
         if (verifySheet != null) {
@@ -2135,6 +2381,7 @@ public final class MainActivity extends Activity {
         else super.onBackPressed();
     }
     @Override protected void onDestroy() {
+        dismissManagerMenu();
         discoveryHandler.removeCallbacks(discoveryTick);
         discoveryHandler.removeCallbacks(joinSearchFinished);
         if(discovery!=null)connector.execute(discovery::close);

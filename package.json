@@ -1,6 +1,6 @@
 {
   "name": "lan-share-local",
-  "version": "1.6.16",
+  "version": "1.6.17",
   "private": true,
   "scripts": {
     "start": "node server.cjs",

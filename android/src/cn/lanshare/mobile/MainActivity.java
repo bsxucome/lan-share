@@ -159,6 +159,7 @@ public final class MainActivity extends Activity {
     private PhoneShareServer retiredHost;
     private PhoneHostView hostView;
     private View homeRoot;
+    private View settingsRoot;
     private TextView homeNetworkLabel;
     private AppUpdater updater;
     private volatile PeerDiscovery discovery;
@@ -188,7 +189,8 @@ public final class MainActivity extends Activity {
         int barFlags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
         if (Build.VERSION.SDK_INT >= 26) barFlags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
         getWindow().getDecorView().setSystemUiVisibility(barFlags);
-        updater = new AppUpdater(this, () -> homeRoot != null && homeRoot.isShown() && hosted == null && !startingHost);
+        updater = new AppUpdater(this, () -> hosted == null && !startingHost &&
+                ((homeRoot != null && homeRoot.isShown()) || (settingsRoot != null && settingsRoot.isShown())));
         showHome();
         connector.execute(() -> {
             try {
@@ -365,6 +367,7 @@ public final class MainActivity extends Activity {
 
     private void showHome() {
         managerRoot = null;
+        settingsRoot = null;
         joinRoot = null;
         hostView = null;
         connectionProblem = false;
@@ -420,15 +423,119 @@ public final class MainActivity extends Activity {
     }
 
     private void showSettings() {
-        PhoneSheet sheet=new PhoneSheet(this,"设置");
-        appendSpace(sheet.body,homeControl("信任设备",0,false,view->{sheet.dialog.dismiss();showTrustManager();}),0,dp(49));
-        appendSpace(sheet.body,homeControl("下载记录",0,false,view->{sheet.dialog.dismiss();showDownloads();}),8,dp(49));
-        appendSpace(sheet.body,homeControl("检查更新",0,false,view->{
-            sheet.dialog.dismiss();
-            if(hosted!=null||startingHost)toast("请先结束分享再更新");
+        managerRoot = null;
+        LinearLayout screen = column();
+        screen.setBackgroundColor(PhoneHostView.SURFACE);
+        applyBars(PhoneHostView.SURFACE, true);
+        screen.addView(settingsHeader("设置", this::showHome), new LinearLayout.LayoutParams(-1, dp(58)));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        LinearLayout body = column();
+        body.setBackgroundColor(PhoneHostView.SURFACE);
+        body.setPadding(dp(16), dp(12), dp(16), dp(20));
+        LinearLayout list = column();
+        list.setBackground(homeOutline(HOME_LINE, 16));
+        list.setPadding(dp(15), 0, dp(15), 0);
+        list.addView(settingsRow("设备管理", "信任与屏蔽设备", "", R.drawable.ic_device_trust, view -> showTrustManager()));
+        addSettingsDivider(list);
+        list.addView(settingsRow("下载记录", "查看已接收的文件", "", R.drawable.ic_download_folder, view -> showDownloads()));
+        addSettingsDivider(list);
+        list.addView(settingsRow("检查更新", "", "v" + appVersion(), R.drawable.ic_refresh_share, view -> {
+            if (hosted != null || startingHost) toast("请先结束分享再更新");
             else updater.check(true);
-        }),8,dp(49));
-        sheet.show(null);
+        }));
+        body.addView(list, new LinearLayout.LayoutParams(-1, -2));
+        scroll.addView(body, new ScrollView.LayoutParams(-1, -2));
+        screen.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        settingsRoot = screen;
+        setContentView(screen);
+    }
+
+    private FrameLayout settingsHeader(String title, Runnable navigateBack) {
+        FrameLayout header = new FrameLayout(this);
+        TextView heading = text(title, 19, true);
+        heading.setGravity(Gravity.CENTER);
+        if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
+        header.addView(heading, new FrameLayout.LayoutParams(-1, -1));
+        ImageButton back = new ImageButton(this);
+        back.setImageResource(R.drawable.ic_back_share);
+        back.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        back.setPadding(dp(10), dp(10), dp(10), dp(10));
+        back.setBackground(homeRipple(Color.TRANSPARENT, 10));
+        back.setContentDescription("返回");
+        back.setOnClickListener(view -> navigateBack.run());
+        FrameLayout.LayoutParams backSpace = new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.START | Gravity.CENTER_VERTICAL);
+        backSpace.setMarginStart(dp(12));
+        header.addView(back, backSpace);
+        return header;
+    }
+
+    private LinearLayout settingsRow(String title, String description, String detail, int image, View.OnClickListener action) {
+        LinearLayout row = horizontal();
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(68));
+        row.setPadding(dp(1), dp(10), dp(1), dp(10));
+        row.setBackground(homeRipple(Color.TRANSPARENT, 10));
+
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(image);
+        icon.setColorFilter(PhoneHostView.ACCENT);
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        icon.setPadding(dp(8), dp(8), dp(8), dp(8));
+        icon.setBackground(background(0xffedf1f4, 10));
+        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        row.addView(icon, new LinearLayout.LayoutParams(dp(38), dp(38)));
+
+        LinearLayout labels = column();
+        labels.setBackgroundColor(Color.TRANSPARENT);
+        TextView name = text(title, 16, true);
+        name.setTextColor(PhoneHostView.INK);
+        labels.addView(name, new LinearLayout.LayoutParams(-1, -2));
+        if (!description.isEmpty()) {
+            TextView summary = text(description, 12, false);
+            summary.setTextColor(HOME_MUTED);
+            appendSpace(labels, summary, 2, -2);
+        }
+        labels.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        LinearLayout.LayoutParams labelSpace = new LinearLayout.LayoutParams(0, -2, 1);
+        labelSpace.setMarginStart(dp(12));
+        row.addView(labels, labelSpace);
+        if (!detail.isEmpty()) {
+            TextView value = text(detail, 12, false);
+            value.setSingleLine(true);
+            value.setTextColor(HOME_MUTED);
+            value.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            LinearLayout.LayoutParams valueSpace = new LinearLayout.LayoutParams(-2, -2);
+            valueSpace.setMarginStart(dp(8));
+            row.addView(value, valueSpace);
+        }
+        ImageView arrow = new ImageView(this);
+        arrow.setImageResource(R.drawable.ic_chevron_right);
+        arrow.setColorFilter(0xff8a99a5);
+        arrow.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams arrowSpace = new LinearLayout.LayoutParams(dp(17), dp(17));
+        arrowSpace.setMarginStart(dp(8));
+        row.addView(arrow, arrowSpace);
+        row.setContentDescription(title + (description.isEmpty() ? "" : "，" + description) + (detail.isEmpty() ? "" : "，" + detail));
+        row.setOnClickListener(action);
+        row.setFocusable(true);
+        row.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override public void onInitializeAccessibilityNodeInfo(View host, android.view.accessibility.AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setClassName(Button.class.getName());
+            }
+        });
+        return row;
+    }
+
+    private void addSettingsDivider(LinearLayout list) {
+        View divider = new View(this);
+        divider.setBackgroundColor(HOME_LINE);
+        LinearLayout.LayoutParams space = new LinearLayout.LayoutParams(-1, dp(1));
+        space.setMarginStart(dp(51));
+        list.addView(divider, space);
     }
 
     private void showJoin() {
@@ -747,12 +854,10 @@ public final class MainActivity extends Activity {
     }
     private void showTrustManager(){
         if(discovery==null){toast("自动发现暂不可用");return;}
+        settingsRoot = null;
         managerTab="trusted";managerSignature="";
         LinearLayout root=column();root.setBackgroundColor(PhoneHostView.SURFACE);
-        LinearLayout header=horizontal();header.setPadding(dp(18),dp(10),dp(18),dp(10));
-        Button back=homeControl("",R.drawable.ic_back_share,false,view->showHome());back.setContentDescription("返回");
-        header.addView(back,new LinearLayout.LayoutParams(dp(40),dp(40)));TextView title=text("信任设备",19,true);title.setPadding(dp(12),0,0,0);header.addView(title);
-        root.addView(header,new LinearLayout.LayoutParams(-1,-2));
+        root.addView(settingsHeader("设备管理", this::showSettings), new LinearLayout.LayoutParams(-1, dp(58)));
         ScrollView scroll=new ScrollView(this);LinearLayout body=column();body.setBackgroundColor(PhoneHostView.SURFACE);body.setPadding(dp(18),dp(13),dp(18),dp(20));
         CheckBox discoveryPreference=new CheckBox(this);
         discoveryPreference.setText("附近设备直连开启后，允许信任设备在新设备发现到期后继续加入");
@@ -2025,7 +2130,8 @@ public final class MainActivity extends Activity {
             });
         }
         else if (hostView != null && hostView.isShown()) requestEndPhoneHost();
-        else if ((joinRoot!=null&&joinRoot.isShown()) || (managerRoot!=null&&managerRoot.isShown()) || scanning || connectionProblem) showHome();
+        else if (managerRoot != null && managerRoot.isShown()) showSettings();
+        else if ((settingsRoot != null && settingsRoot.isShown()) || (joinRoot!=null&&joinRoot.isShown()) || scanning || connectionProblem) showHome();
         else super.onBackPressed();
     }
     @Override protected void onDestroy() {

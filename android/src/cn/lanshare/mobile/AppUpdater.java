@@ -25,7 +25,7 @@ import org.json.JSONObject;
 
 @SuppressWarnings("deprecation")
 final class AppUpdater {
-    static final int INSTALL_PERMISSION = 46;
+    static final int INSTALL_PERMISSION = 47;
     private static final String API = "https://api.github.com/repos/bsxucome/lan-share/releases/latest";
     private static final String BASE = "https://github.com/bsxucome/lan-share/releases/download/";
     interface HomeState { boolean available(); }

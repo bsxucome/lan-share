@@ -157,6 +157,19 @@
     return name || fallback || (current.peer ? "安卓手机" : "Windows 电脑");
   }
 
+  const androidPage = "https://bsxucome.github.io/lan-share/";
+  const iosBrowser = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+
+  function desktopGuestMenu() {
+    return `<div class="guest-menu-anchor">
+      <button type="button" class="quiet icon-button guest-more" data-action="guest-menu"
+        aria-controls="guest-menu" aria-expanded="false" aria-label="更多" title="更多">${icon("more")}</button>
+      <div class="guest-menu" id="guest-menu" hidden>
+        ${button("扫码下载安卓版","android-qr",{type:"guest-menu-item",glyph:"devices"})}
+      </div></div>`;
+  }
+
   function guestControls(downloads) {
     if (desktopGuest) return downloads;
     const name = safe(sharingDeviceName());
@@ -168,12 +181,14 @@
       <div class="guest-menu" id="guest-menu" hidden>
         <div class="guest-menu-heading"><span>${connected ? "当前分享来自" : "上次分享来自"}</span><strong>${name}</strong></div>
         ${button("下载记录","downloads",{type:"guest-menu-item",glyph:"folder"})}
+        ${!android && !iosBrowser ? `<a class="guest-menu-item android-link" href="${androidPage}"
+          target="_blank" rel="noopener noreferrer">${icon("devices")}下载安卓版</a>` : ""}
         ${!guestLeft ? button("退出分享","guest-leave",{type:"guest-menu-item guest-menu-leave",glyph:"end"}) : ""}
       </div></div>`;
   }
 
   function setGuestMenu(open, returnFocus = false) {
-    const control = host.querySelector(".guest-device-button");
+    const control = host.querySelector('[data-action="guest-menu"]');
     const menu = host.querySelector("#guest-menu");
     guestMenuOpen = Boolean(open && menu);
     if (control && menu) {
@@ -303,7 +318,7 @@
     </section>`;
   }
 
-  function qr(value) {
+  function qr(value, label = "局域网连接二维码") {
     if (!value || !window.qrcodegen) return "";
     const code = qrcodegen.QrCode.encodeText(value, qrcodegen.QrCode.Ecc.MEDIUM);
     const quiet = 4;
@@ -314,7 +329,7 @@
         if (code.getModule(x,y)) drawing += `M${x + quiet} ${y + quiet}h1v1h-1z`;
       }
     }
-    return `<svg class="qr" viewBox="0 0 ${size} ${size}" role="img" aria-label="局域网连接二维码"><path fill="currentColor" shape-rendering="crispEdges" d="${drawing}"/></svg>`;
+    return `<svg class="qr" viewBox="0 0 ${size} ${size}" role="img" aria-label="${safe(label)}"><path fill="currentColor" shape-rendering="crispEdges" d="${drawing}"/></svg>`;
   }
 
   function networkName(label) {
@@ -899,7 +914,7 @@
     const downloads = desktopGuest ? button("接收目录","join-folder",{type:"quiet",glyph:"folder",iconOnly:true}) :
       !android || nativeDownloads ? button("下载记录","downloads",{type:"quiet",glyph:"folder",iconOnly:true}) : "";
     const desktopExit = desktopGuest ? button("退出分享","guest-leave",{type:"guest-header-leave",glyph:"end"}) : "";
-    const initialTools = desktopGuest ? `<div class="guest-header-tools">${downloads}${desktopExit}</div>` : downloads;
+    const initialTools = desktopGuest ? `<div class="guest-header-tools">${downloads}${desktopGuestMenu()}${desktopExit}</div>` : downloads;
     const header = receivedState && (!terminal || current.files.length) ? `<header class="phone-toolbar"><div class="phone-toolbar-inner">
       <div class="tabs" role="group" aria-label="收发文件">
         ${unreadTab("接收","receive",unreadFiles,"个新接收文件")}
@@ -917,7 +932,7 @@
         </section>` : "";
     const showTransfers = receivedState && (!terminal || current.files.length > 0);
     const empty = receive ? unavailable ? "暂无接收记录" : "暂无待接收文件" : "暂无发送记录";
-    const desktopBar = desktopGuest && showTransfers ? `<header class="chrome"><div class="chrome-inner">${appTitle}${desktopExit}</div></header>` : "";
+    const desktopBar = desktopGuest && showTransfers ? `<header class="chrome"><div class="chrome-inner">${appTitle}<div class="guest-header-tools">${desktopGuestMenu()}${desktopExit}</div></div></header>` : "";
     const connected = current.active && !unavailable;
     const desktopFooter = desktopGuest ? `<footer class="guest-footer"><div><span class="guest-footer-state${connected ? " connected" : ""}">
       <i class="guest-status-dot" aria-hidden="true"></i>${connected ? "已连接" : "已断开"} · ${safe(sharingDeviceName())}</span></div></footer>` : "";
@@ -1365,6 +1380,13 @@
         joinAddressError = "";
         render();
         return host.querySelector(joinAddressOpen ? "#join-url" : ".join-address-toggle")?.focus({preventScroll:true});
+      case "android-qr":
+        setGuestMenu(false,true);
+        return dialogView("扫码下载安卓版",`<div class="android-qr">
+          ${qr(androidPage,"安卓版下载页二维码")}
+          <p>用安卓手机相机扫码，打开官方下载页。</p>
+          <small>下载安装包需要联网</small>
+        </div>`,button("关闭","close"));
       case "guest-menu":
         return setGuestMenu(!guestMenuOpen);
       case "guest-leave":
@@ -1647,6 +1669,7 @@
 
   document.addEventListener("click", async event => {
     if (guestMenuOpen && !event.target.closest(".guest-menu-anchor")) setGuestMenu(false);
+    if (event.target.closest(".android-link")) setGuestMenu(false,true);
     const control = event.target.closest("button[data-action]");
     if (!control || control.disabled) return;
     control.disabled = true;

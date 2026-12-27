@@ -589,7 +589,7 @@ public final class MainActivity extends Activity {
         scanSpace.rightMargin = dp(8);
         joinScan = homeControl("扫一扫", R.drawable.ic_scan_connection, false, view -> requestScan());
         joinScan.setBackground(homeRipple(0xffedf2f6, 10));
-        joinAddressButton = homeControl("输入连接地址", R.drawable.ic_connection_link, false, view -> showAddressSheet());
+        joinAddressButton = homeControl("输入 IP 或链接", R.drawable.ic_connection_link, false, view -> showAddressSheet());
         actions.addView(joinScan, scanSpace);
         actions.addView(joinAddressButton, new LinearLayout.LayoutParams(0, dp(48), 1));
         root.addView(actions, new LinearLayout.LayoutParams(-1, -2));
@@ -671,7 +671,7 @@ public final class MainActivity extends Activity {
         String error = state == null ? "" : state.optString("error");
         String connecting = state == null ? "" : state.optString("connecting");
         boolean unavailable = state != null && !state.optBoolean("ready") && !error.isEmpty();
-        boolean searching = !unavailable && SystemClock.uptimeMillis() < joinSearchUntil;
+        boolean searching = !unavailable && error.isEmpty() && connecting.isEmpty() && SystemClock.uptimeMillis() < joinSearchUntil;
         JSONArray hosts = new JSONArray();
         if (state != null) for (String key : new String[]{"trusted", "others"}) {
             JSONArray devices = state.optJSONArray(key);
@@ -740,7 +740,7 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
         appendSpace(status, heading, searching ? 16 : 0, -2);
         if (!searching) {
-            TextView help = text(unavailable ? "可以扫描连接码或输入对方的连接地址。" : "请让对方开启「附近设备直连」", 14, false);
+            TextView help = text(!canRetry ? "正在连接…" : unavailable ? "可以扫码或粘贴对方的完整连接地址。" : "可直接输入分享方 IP，或让对方开启「附近设备直连」", 14, false);
             help.setTextColor(HOME_MUTED);
             help.setGravity(Gravity.CENTER);
             appendSpace(status, help, 10, -2);
@@ -1391,14 +1391,14 @@ public final class MainActivity extends Activity {
     }
 
     private void showAddressSheet() {
-        PhoneSheet sheet = new PhoneSheet(this,"连接地址");
+        PhoneSheet sheet = new PhoneSheet(this,"输入 IP 或链接");
         LinearLayout fields = sheet.body;
         EditText addressField = new EditText(this);
         addressField.setId(View.generateViewId());
         addressField.setTextColor(INK);
         addressField.setTextSize(16);
         addressField.setHintTextColor(HOME_MUTED);
-        addressField.setHint("粘贴连接地址");
+        addressField.setHint("输入 IP 地址或粘贴分享链接");
         addressField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         addressField.setSingleLine(true);
         addressField.setImeOptions(EditorInfo.IME_ACTION_GO);
@@ -1479,8 +1479,20 @@ public final class MainActivity extends Activity {
 
     private boolean connect(String raw) {
         Matcher link = LINK.matcher(raw.trim());
+        String ip = raw.trim();
+        if (ip.matches("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}")) {
+            if (!privateAddress(ip)) { toast("请输入有效的局域网 IP 地址"); return false; }
+            PeerDiscovery service = discovery;
+            if (service == null) { toast("IP 连接暂不可用，请扫码或粘贴完整链接"); return false; }
+            boolean started = service.requestIp(ip);
+            if (!started) { toast(service.snapshot().optString("error")); return false; }
+            lastLink = ip;
+            hideAddressKeyboard();
+            updateDiscovery();
+            return true;
+        }
         if (!link.matches() || !privateAddress(link.group(1))) {
-            toast("请扫描局域网分享的连接码");
+            toast("请输入局域网 IP 地址或完整分享链接");
             return false;
         }
         int port = Integer.parseInt(link.group(2));

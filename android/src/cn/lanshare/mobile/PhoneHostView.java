@@ -78,6 +78,7 @@ final class PhoneHostView extends LinearLayout {
     private ScrollView messageScroll;
     private int largestHeight;
     private NearbyGuide waitingGuide;
+    private TextView waitingIp;
     private PhoneSheet shareSheet;
     private NearbyGuide shareGuide;
     private PopupWindow connectionMenu;
@@ -153,6 +154,7 @@ final class PhoneHostView extends LinearLayout {
         }
         if (waiting && share.linked()) showTransfers();
         if (waiting) {
+            waitingIp.setVisibility(canJoinByIp() ? VISIBLE : GONE);
             if (waitingGuide.isShown()) waitingGuide.refresh();
         } else {
             List<PhoneShareServer.Peer> peers = share.connectedPeers();
@@ -255,6 +257,8 @@ final class PhoneHostView extends LinearLayout {
             qrSpace.topMargin = dp(12);
             card.addView(qrImage(length),qrSpace);
         }
+        waitingIp = ipControl();
+        addSpaced(card,waitingIp,6,dp(44));
         addWaitingOptions(card);
         center.addView(card,new LayoutParams(width,-2));
         scroll.addView(center,new ScrollView.LayoutParams(-1,-2));
@@ -449,6 +453,30 @@ final class PhoneHostView extends LinearLayout {
             qr.setImageBitmap(Bitmap.createBitmap(pixels,width,height,Bitmap.Config.ARGB_8888));
         } catch (WriterException ignored) {}
         return qr;
+    }
+
+    private boolean canJoinByIp() {
+        JSONObject state = discovery.get();
+        return state != null && state.optBoolean("ipReady");
+    }
+
+    private TextView ipControl() {
+        String ip = share.localIp();
+        TextView view = label("IP 地址 · " + ip, 15, true);
+        view.setTextColor(ACCENT);
+        view.setGravity(Gravity.CENTER);
+        view.setCompoundDrawablesRelative(null,null,menuIcon(R.drawable.ic_copy_message,16,MUTED),null);
+        view.setCompoundDrawablePadding(dp(7));
+        view.setBackground(new RippleDrawable(ColorStateList.valueOf(0x18233d52),null,block(Color.WHITE,10,false)));
+        view.setFocusable(true);
+        view.setContentDescription("复制分享方 IP 地址，" + ip);
+        view.setOnClickListener(v -> {
+            ClipboardManager clipboard = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+            clipboard.setPrimaryClip(ClipData.newPlainText("分享方 IP",ip));
+            if (android.os.Build.VERSION.SDK_INT < 33) Toast.makeText(getContext(),"IP 地址已复制",Toast.LENGTH_SHORT).show();
+        });
+        view.setVisibility(canJoinByIp() ? VISIBLE : GONE);
+        return view;
     }
 
     private void copyAddress() {
@@ -725,6 +753,7 @@ final class PhoneHostView extends LinearLayout {
         qrSpace.gravity = Gravity.CENTER_HORIZONTAL;
         qrSpace.topMargin = dp(8);
         sheet.body.addView(qrImage(length),qrSpace);
+        addSpaced(sheet.body,ipControl(),6,dp(44));
         addSpaced(sheet.body,button("复制连接地址",false,this::copyAddress),8,-2);
         String name = PhoneShareServer.nickname(getContext());
         addSpaced(sheet.body,button("我的昵称 · " + (name.isEmpty() ? "自动分配" : name),false,this::editNickname),6,-2);

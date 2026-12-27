@@ -132,9 +132,10 @@ final class PeerDiscovery implements AutoCloseable {
     }
     private static final class Pair {
         final String id;
-        final Device peer;
+        volatile Device peer;
         final SSLSocket socket;
         final boolean initiator;
+        boolean byIp;
         final long until=System.currentTimeMillis()+PAIR_TIMEOUT;
         volatile String code;
         volatile boolean confirmed,remember,automatic,cancelled;
@@ -166,11 +167,12 @@ final class PeerDiscovery implements AutoCloseable {
         Pair p=pair;
         return object("mode",publicNow()?"public":nearbyEnabled&&"trusted".equals(mode)?"trusted":"off",
                 "visibility",mode,"until",until,"ready",server!=null&&udp!=null,"error",error,"trusted",a,"others",b,"blocked",c,
+                "ipReady",server!=null&&server.getLocalPort()==PORT,
                 "connecting",p==null?requestedPeer:p.peer.id,
                 "pairing",p==null||p.code==null||p.automatic||p.cancelled?JSONObject.NULL:object("id",p.id,"peer",p.peer.name,"ip",p.peer.ip,"kind",p.peer.kind,"code",p.code,"until",p.until,"confirmed",p.confirmed,"trust",p.remember));
     }
     synchronized void makeDiscoverable(boolean value){
-        if(!value){endHosting();return;}
+        if(!value){endHosting(true);return;}
         if(!host.hosting())return;
         nearbyEnabled=true;
         until=System.currentTimeMillis()+300000;
@@ -181,10 +183,11 @@ final class PeerDiscovery implements AutoCloseable {
         saveLists();
         refresh();
     }
-    synchronized void endHosting(){
+    synchronized void endHosting(){endHosting(false);}
+    private synchronized void endHosting(boolean nearbyOnly){
         nearbyEnabled=false;
         until=0;
-        if(pair!=null&&!pair.initiator)cancelPair(pair);
+        if(pair!=null&&!pair.initiator&&!(nearbyOnly&&pair.byIp))cancelPair(pair);
         refresh();
     }
     private boolean publicNow(){return System.currentTimeMillis()<until;}
@@ -220,7 +223,10 @@ final class PeerDiscovery implements AutoCloseable {
         stopNetwork();
         network=next;if(next==null)return;
         SSLServerSocket srv=(SSLServerSocket)tls.getServerSocketFactory().createServerSocket();
-        srv.setNeedClientAuth(true);enableProtocols(srv);srv.bind(new InetSocketAddress(next.address,0),24);server=srv;
+        srv.setNeedClientAuth(true);enableProtocols(srv);
+        try { srv.bind(new InetSocketAddress(next.address,PORT),24); }
+        catch(java.net.BindException occupied) { srv.bind(new InetSocketAddress(next.address,0),24); }
+        server=srv;
         DatagramSocket ds=new DatagramSocket(null);udp=ds;ds.setReuseAddress(true);next.network.bindSocket(ds);ds.bind(new InetSocketAddress(PORT));ds.setBroadcast(true);
         if(next.wifi){WifiManager wm=(WifiManager)app.getSystemService(Context.WIFI_SERVICE);multicast=wm.createMulticastLock("LanShareDiscovery");multicast.setReferenceCounted(false);multicast.acquire();}
         new Thread(()->accept(srv),"LanShare-Peer-Accept").start();
@@ -311,17 +317,35 @@ final class PeerDiscovery implements AutoCloseable {
         sockets.put(socket,id);
         return new Device(id,name,kind,socket.getInetAddress().getHostAddress(),encode(cert.getEncoded()),port,System.currentTimeMillis());
     }
-    private SSLSocket connect(Device peer)throws Exception{
+    private SSLSocket dial(String ip,int port)throws Exception{
         NetworkInfo info=network;if(info==null)throw new IOException("网络未连接");
         Socket raw=info.network.getSocketFactory().createSocket();
         try{
-            raw.connect(new InetSocketAddress(peer.ip,peer.port),4000);
-            SSLSocket socket=(SSLSocket)tls.getSocketFactory().createSocket(raw,peer.ip,peer.port,true);
-            enableProtocols(socket);socket.setSoTimeout(70000);socket.startHandshake();
-            Device actual=authenticate(socket,peer.name,peer.kind,peer.port);
-            if(!actual.id.equals(peer.id)){socket.close();throw new IOException("设备身份已变化");}
+            raw.connect(new InetSocketAddress(ip,port),4000);
+            SSLSocket socket=(SSLSocket)tls.getSocketFactory().createSocket(raw,ip,port,true);
+            enableProtocols(socket);socket.setSoTimeout(6000);socket.startHandshake();socket.setSoTimeout(70000);
             return socket;
         }catch(Exception e){closeSocket(raw);throw e;}
+    }
+    private SSLSocket connect(Device peer)throws Exception{
+        SSLSocket socket=dial(peer.ip,peer.port);
+        try{
+            Device actual=authenticate(socket,peer.name,peer.kind,peer.port);
+            if(!actual.id.equals(peer.id))throw new IOException("设备身份已变化");
+            return socket;
+        }catch(Exception e){sockets.remove(socket);closeSocket(socket);throw e;}
+    }
+    synchronized boolean requestIp(String ip){
+        if(pair!=null||!requestedPeer.isEmpty()||!host.available("computer",true)){error="请先结束当前连接";return false;}
+        try {
+            if(network==null||server==null||!network.local(InetAddress.getByName(ip))){
+                error="请输入当前局域网内的 IP 地址";return false;
+            }
+        } catch(IOException invalid){error="IP 地址无效";return false;}
+        error="";
+        requestedPeer=ip;
+        try { workers.execute(()->outgoing(null,ip));return true; }
+        catch(RejectedExecutionException busy){requestedPeer="";error="连接繁忙，请稍后重试";return false;}
     }
     synchronized void request(String id){
         if(pair!=null||!requestedPeer.isEmpty())return;
@@ -329,16 +353,26 @@ final class PeerDiscovery implements AutoCloseable {
         if(!host.available(peer.kind,true)){error="请先结束当前连接";return;}
         error="";
         requestedPeer=id;
-        try{workers.execute(()->outgoing(peer));}
+        try{workers.execute(()->outgoing(peer,null));}
         catch(RejectedExecutionException e){requestedPeer="";error="连接繁忙，请稍后重试";}
     }
-    private void outgoing(Device peer){
+    private void outgoing(Device peer,String ip){
         Pair connecting=null;SSLSocket socket=null;
         try{
-            socket=connect(peer);
-            synchronized(this){if(pair!=null)throw new IOException("正在连接其他设备");connecting=new Pair(random(),peer,socket,true);pair=connecting;}
+            if(ip==null)socket=connect(peer);
+            else{
+                socket=dial(ip,PORT);
+                peer=authenticate(socket,ip,"computer",PORT);
+                socket.setSoTimeout(6000);
+            }
+            synchronized(this){
+                if(pair!=null)throw new IOException("正在连接其他设备");
+                connecting=new Pair(random(),peer,socket,true);
+                connecting.byIp=ip!=null;
+                pair=connecting;
+            }
             pairing(connecting,null);
-        }catch(Exception e){if(connecting==null||!connecting.cancelled)error="连接未完成，请重新连接";android.util.Log.d("LanShare","发现连接未完成: "+e.getClass().getSimpleName());}
+        }catch(Exception e){if(connecting==null||!connecting.cancelled)error=ip==null?"连接未完成，请重新连接":"IP 连接未完成，请确认对方已开启分享、两端已更新且处于同一局域网";}
         finally{if(socket!=null){sockets.remove(socket);closeSocket(socket);}synchronized(this){requestedPeer="";if(pair==connecting)pair=null;}}
     }
     private void incoming(SSLSocket socket){
@@ -353,12 +387,14 @@ final class PeerDiscovery implements AutoCloseable {
             int port=first.getInt("port");
             if(!hex(id)||!hex(first.getString("commit"))||name.length()>80||port<1||port>65535||!Arrays.asList("phone","computer").contains(kind))return;
             synchronized(this){
-                if(!nearbyEnabled||!foreground||!host.available(kind,false)||pair!=null||
-                        (!publicNow()&&("hidden".equals(mode)||!trusted.containsKey(peer.id))))return;
+                boolean byIp=first.optBoolean("byIp")&&socket.getLocalPort()==PORT;
+                if(!foreground||!host.available(kind,false)||pair!=null||
+                        (!byIp&&(!nearbyEnabled||(!publicNow()&&("hidden".equals(mode)||!trusted.containsKey(peer.id))))))return;
                 long now=System.currentTimeMillis();Long last=requests.get(peer.ip);
                 if(last!=null&&now-last<2500)return;
                 if(requests.size()>256)requests.clear();requests.put(peer.ip,now);
-                connecting=new Pair(id,new Device(peer.id,name,kind,peer.ip,peer.cert,port,now),socket,false);pair=connecting;
+                connecting=new Pair(id,new Device(peer.id,name,kind,peer.ip,peer.cert,port,now),socket,false);
+                connecting.byIp=byIp;pair=connecting;
             }
             pairing(connecting,first);
         }catch(Exception e){android.util.Log.d("LanShare","发现请求结束: "+e.getClass().getSimpleName()+": "+e.getMessage());}
@@ -370,11 +406,24 @@ final class PeerDiscovery implements AutoCloseable {
         if(current.initiator){
             String name=PhoneShareServer.nickname(app);if(name.isEmpty())name=android.os.Build.MODEL;
             writeFrame(socket,object("op","pair","flow",2,"id",id,"commit",commit(id,nonce),"trusted",trustedPeer,
-                    "name",name,"kind","phone","port",server.getLocalPort()));
+                    "name",name,"kind","phone","port",server.getLocalPort(),"byIp",current.byIp));
             first=readFrame(socket);
             if(!"challenge".equals(first.optString("op"))||first.optInt("flow")!=2||!id.equals(first.optString("id"))||!hex(first.getString("commit")))throw new IOException("连接验证无效");
+            if(current.byIp){
+                String kind=first.getString("kind"),remoteName=first.getString("name");
+                if(remoteName.length()>80||!Arrays.asList("phone","computer").contains(kind))throw new IOException("分享设备信息无效");
+                current.peer=peer=new Device(peer.id,remoteName,kind,peer.ip,peer.cert,peer.port,peer.lastSeen);
+                socket.setSoTimeout(70000);
+            }
             writeFrame(socket,object("op","reveal","nonce",nonce));
-        }else writeFrame(socket,object("op","challenge","flow",2,"id",id,"commit",commit(id,nonce),"trusted",trustedPeer,"port",server.getLocalPort()));
+        }else {
+            JSONObject response=object("op","challenge","flow",2,"id",id,"commit",commit(id,nonce),"trusted",trustedPeer,"port",server.getLocalPort());
+            if(current.byIp){
+                String name=PhoneShareServer.nickname(app);
+                response.put("name",name.isEmpty()?android.os.Build.MODEL:name).put("kind","phone");
+            }
+            writeFrame(socket,response);
+        }
         JSONObject reveal=readFrame(socket);String remoteNonce=reveal.getString("nonce");
         if(!"reveal".equals(reveal.optString("op"))||!hex(remoteNonce)||!commit(id,remoteNonce).equals(first.getString("commit")))throw new IOException("连接验证无效");
         if(!current.initiator)writeFrame(socket,object("op","reveal","nonce",nonce));

@@ -533,7 +533,7 @@
     const unavailable = !current.addresses.length || !discovery?.ready && Boolean(discovery?.error);
     const searching = joinSearching && !unavailable;
     const title = unavailable ? "无法自动查找分享" : "未找到附近的分享";
-    const help = unavailable ? "可以输入对方的连接地址。" : "请让对方开启「附近设备直连」";
+    const help = unavailable ? "可以粘贴对方的完整连接地址。" : "可直接输入分享方 IP，或让对方开启「附近设备直连」";
     const content = devices.length ? `<div class="join-list" aria-label="找到的分享">${devices.map(device => `
       <button type="button" class="join-row" data-action="discovery-connect" data-value="${safe(device.id)}"${busy ? " disabled" : ""}>
       ${tile(device.kind === "computer" ? "monitor" : "phone")}<span class="discovery-device"><strong>${safe(device.name)}</strong><span>${safe(device.ip)}</span></span>
@@ -545,12 +545,12 @@
         <div role="status"><h2>${title}</h2><p>${help}</p></div>
         ${unavailable ? "" : button("重新查找","join-retry",{type:"primary join-retry",disabled:busy})}</div>`;
     const actions = joinAddressOpen ? `<form id="join-address-form" class="join-address-form"><div class="join-address-controls">
-      <input id="join-url" type="text" inputmode="url" aria-label="连接地址" placeholder="粘贴连接地址" autocomplete="off" spellcheck="false"
+      <input id="join-url" type="text" inputmode="url" aria-label="连接地址" placeholder="输入 IP 地址或粘贴分享链接" autocomplete="off" spellcheck="false"
         value="${safe(joinAddress)}" required${busy ? " disabled" : ""}>
       <button type="submit" class="primary"${busy ? " disabled" : ""}>${joinAddressSending ? "连接中…" : "加入"}</button>
       ${button("收起","join-address",{type:"quiet",glyph:"x",iconOnly:true,disabled:busy})}</div>
-      <p class="join-address-error" role="status"${joinAddressError ? "" : " hidden"}>${safe(joinAddressError)}</p></form>` :
-      button("输入连接地址","join-address",{type:"join-address-toggle",glyph:"link",disabled:busy});
+      <p class="join-address-error" role="status">${safe(joinAddressError || (busy ? "正在连接…" : discovery?.error || ""))}</p></form>` :
+      button("输入 IP 或连接地址","join-address",{type:"join-address-toggle",glyph:"link",disabled:busy});
     const error = discovery?.ready && discovery.error && !busy && !joinAddressOpen ? `<p class="discovery-error" role="status">${safe(discovery.error)}</p>` : "";
     return `<section class="join-page"><div class="join-content${devices.length ? " has-devices" : ""}">${content}${error}</div>
       <div class="join-actions">${actions}</div></section>`;
@@ -787,6 +787,7 @@
     return `<section class="flow-card wait-flow" aria-labelledby="scan-heading">
       <h2 id="scan-heading">扫码加入分享</h2><p>两台设备需连接同一局域网</p>
       ${qrAvailable ? qr(url) : button("启用二维码","qr",{glyph:"code"})}
+      ${discovery?.ipReady && current.hostIp ? button("IP 地址 · " + safe(current.hostIp),"copy-ip",{type:"quiet share-ip",glyph:"copy"}) : ""}
       <button type="button" class="quiet wait-options-toggle" data-action="join-options" data-value=""
         aria-expanded="${joinOptionsOpen}" aria-controls="wait-options">其他加入方式${icon("down")}</button>
       <div id="wait-options" class="wait-options"${joinOptionsOpen ? "" : " hidden"}>
@@ -837,7 +838,7 @@
               ${current.discovery?.ready ? button("附近设备直连","discovery-prompt",{type:"pair-toggle",glyph:"wifi"}) : ""}
             </div>
             <div class="qr-box" id="qr-box"${expanded ? "" : " hidden"}>
-              ${expanded ? qr(url) + button("连接地址","address",{type:"pair-address quiet",glyph:"copy"}) : ""}
+              ${expanded ? qr(url) + (current.discovery?.ipReady ? button("IP 地址 · " + safe(current.hostIp),"copy-ip",{type:"quiet share-ip",glyph:"copy"}) : "") + button("连接地址","address",{type:"pair-address quiet",glyph:"copy"}) : ""}
             </div>
           </section>
           <section class="sidebar-card send-card" aria-label="发送文件">
@@ -1525,6 +1526,9 @@
         render();
         host.querySelector("#qr-box")?.scrollIntoView({block:"nearest"});
         return;
+      case "copy-ip":
+        try { await navigator.clipboard.writeText(current.hostIp); return showNotice("IP 地址已复制"); }
+        catch { return dialogView("分享方 IP",`<input aria-label="分享方 IP" value="${safe(current.hostIp)}" readonly>`,button("关闭","close")); }
       case "address":
         return dialogView("连接地址",`<p>手机和电脑需在同一局域网。</p><input id="copy-address" aria-label="连接地址" value="${safe(current.url)}" readonly>`,
           button("关闭","close") + button("复制","copy",{type:"primary",glyph:"copy"}));
@@ -1687,13 +1691,14 @@
     if (joinAddressSending || current.discovery?.connecting) return;
     joinAddressError = "";
     if (!joinAddress.trim()) {
-      joinAddressError = "请输入连接地址";
+      joinAddressError = "请输入 IP 地址或完整连接地址";
     } else {
       joinAddressSending = true;
       render();
       try {
         const result = await api("/join/address","POST",{address:joinAddress.trim(),network:current.discovery?.address});
-        return location.replace(result.guestPath);
+        if (result.guestPath) return location.replace(result.guestPath);
+        current = result; // IP pairing continues through the existing confirmation dialog.
       } catch (error) { joinAddressError = error.message; }
       finally { joinAddressSending = false; }
     }

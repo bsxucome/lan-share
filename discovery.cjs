@@ -181,7 +181,19 @@ class Discovery {
     server.on("tlsClientError",() => {});
     server.maxConnections=48;
     this.tlsServer = server;
-    await new Promise((resolve,reject) => { server.once("error",reject); server.listen(0,adapter.address,resolve); });
+    // IP joins use the TCP counterpart of the UDP discovery port.
+    await new Promise((resolve,reject) => {
+      const listening = () => { server.off("error",failed); resolve(); };
+      const failed = error => {
+        server.off("listening",listening);
+        if (error.code !== "EADDRINUSE") return reject(error);
+        // Keep QR and nearby pairing usable if another instance owns the IP port.
+        server.once("error",reject);
+        server.listen(0,adapter.address,resolve);
+      };
+      server.once("error",failed);
+      server.listen(port,adapter.address,listening);
+    });
     server.on("error",() => {});
     const udp = dgram.createSocket({type:"udp4",reuseAddr:true});
     this.udp = udp;
@@ -203,7 +215,7 @@ class Discovery {
   close() { clearInterval(this.timer); this.stopNetwork(); }
 
   makeDiscoverable(enabled) {
-    if (!enabled) return this.endHosting();
+    if (!enabled) return this.endHosting(true);
     this.nearbyEnabled = true;
     this.until = Date.now()+300000;
     this.tick();
@@ -215,10 +227,10 @@ class Discovery {
   }
   publicNow() { return Date.now() < this.until; }
 
-  endHosting() {
+  endHosting(nearbyOnly = false) {
     this.nearbyEnabled = false;
     this.until = 0;
-    if (this.pair && !this.pair.initiator) this.pair.socket.destroy();
+    if (this.pair && !this.pair.initiator && !(nearbyOnly && this.pair.byIp)) this.pair.socket.destroy();
   }
   snapshot() {
     const devices = [...this.devices.values()].filter(device => !this.blocked.has(device.id));
@@ -229,7 +241,8 @@ class Discovery {
         .map(({cert,lastSeen,port,...item}) => item),
       others:devices.filter(item => !this.trust.has(item.id)).map(({cert,lastSeen,port,...item}) => item),
       blocked:[...this.blocked.values()].map(({id,name,kind,ip}) => ({id,name,kind,ip})),
-      connecting:this.pair?.peer.id,
+      ipReady:this.tlsServer?.listening && this.tlsServer.address().port === port,
+      connecting:this.pair?.peer.id || this.pair?.peer.ip,
       pairing:this.pair?.code && !this.pair.automatic ? {id:this.pair.id,peer:this.pair.peer.name,ip:this.pair.peer.ip,kind:this.pair.peer.kind,
         code:this.pair.code,until:this.pair.until,confirmed:this.pair.confirmed,trust:this.pair.remember} : null,
     };
@@ -309,7 +322,9 @@ class Discovery {
       socket.once("error",reject);
       socket.once("close",() => reject(Error("连接失败")));
     });
-    if (this.peer(socket).id !== peer.id) throw Error("设备身份已变化");
+    const actual = this.peer(socket);
+    if (peer.id !== undefined && actual.id !== peer.id) throw Error("设备身份已变化");
+    return actual;
   }
   async openTransport(peer,grant) {
     const socket = this.connect(peer);
@@ -321,15 +336,17 @@ class Discovery {
       return socket;
     } catch (error) { socket.destroy(); throw error; }
   }
-  async outgoing(id) {
+  async outgoing(id, ip = "") {
     if (this.pair) throw Error("正在连接其他设备");
-    const peer = this.devices.get(id);
+    if (ip && (!this.adapter || !localSubnet(ip,this.adapter))) throw Error("设备不在同一局域网");
+    const peer = ip ? {ip,port,name:ip,kind:"computer"} : this.devices.get(id);
     if (!peer || this.blocked.has(id)) throw Error("设备不在线");
     const socket = this.connect(peer);
-    const pair = {id:random(),socket,peer,initiator:true,until:Date.now()+timeout,confirmed:false,remember:false};
+    const pair = {id:random(),socket,peer,initiator:true,byIp:Boolean(ip),until:Date.now()+timeout,confirmed:false,remember:false};
     this.pair = pair;
     try {
-      await this.authenticate(socket,peer);
+      const actual = await this.authenticate(socket,peer);
+      if (ip) Object.assign(peer,actual);
       socket.setTimeout(70000);
       await this.pairing(pair);
     } finally {
@@ -342,13 +359,14 @@ class Discovery {
     const peer = this.peer(socket);
     const first = await readFrame(socket);
     if (first.op === "data") return this.tunnel(socket,peer.id,first.grant);
-    if (first.op !== "pair" || first.flow !== 2 || this.pair || !this.nearbyEnabled || !this.roles.hosting(this.adapter.address) ||
-        (!this.publicNow() && (this.mode === "hidden" || !this.trust.has(peer.id))) || !hex(first.id) || !hex(first.commit) ||
+    const byIp = first.byIp === true && socket.localPort === port;
+    if (first.op !== "pair" || first.flow !== 2 || this.pair || !this.roles.hosting(this.adapter.address) ||
+        (!byIp && (!this.nearbyEnabled || (!this.publicNow() && (this.mode === "hidden" || !this.trust.has(peer.id))))) || !hex(first.id) || !hex(first.commit) ||
         !["phone","computer"].includes(first.kind) || typeof first.name !== "string" || first.name.length > 80) throw Error("连接请求不允许");
     const last = this.requests.get(peer.ip) || 0;
     if (Date.now()-last < 2500) throw Error("请求过于频繁");
     this.requests.set(peer.ip,Date.now());
-    const pair = {id:first.id,socket,peer:{...peer,kind:first.kind,name:first.name},initiator:false,until:Date.now()+timeout,confirmed:false,remember:false};
+    const pair = {id:first.id,socket,peer:{...peer,kind:first.kind,name:first.name},initiator:false,byIp,until:Date.now()+timeout,confirmed:false,remember:false};
     this.pair = pair;
     try { await this.pairing(pair,first); }
     finally { socket.destroy(); if (this.pair === pair) this.pair = null; }
@@ -358,12 +376,18 @@ class Discovery {
     const nonce = random();
     const trusted = this.trust.has(peer.id);
     if (initiator) {
-      frame(socket,{op:"pair",flow:2,id,commit:commit(id,nonce),trusted,name:this.name() || "我的电脑",kind:"computer",port:this.tlsServer.address().port});
+      frame(socket,{op:"pair",flow:2,id,commit:commit(id,nonce),trusted,byIp:pair.byIp,name:this.name() || "我的电脑",kind:"computer",port:this.tlsServer.address().port});
       first = await readFrame(socket);
       if (first.op !== "challenge" || first.flow !== 2 || first.id !== id || !hex(first.commit)) throw Error("连接验证无效");
+      if (pair.byIp) {
+        if (!["phone","computer"].includes(first.kind) || typeof first.name !== "string" || first.name.length > 80) throw Error("分享设备信息无效");
+        peer.name = first.name;
+        peer.kind = first.kind;
+      }
       frame(socket,{op:"reveal",nonce});
     } else {
-      frame(socket,{op:"challenge",flow:2,id,commit:commit(id,nonce),trusted,port:this.tlsServer.address().port});
+      frame(socket,{op:"challenge",flow:2,id,commit:commit(id,nonce),trusted,port:this.tlsServer.address().port,
+        ...(pair.byIp ? {name:this.name() || "我的电脑",kind:"computer"} : {})});
     }
     const reveal = await readFrame(socket);
     if (reveal.op !== "reveal" || !hex(reveal.nonce) || commit(id,reveal.nonce) !== first.commit) throw Error("连接验证无效");

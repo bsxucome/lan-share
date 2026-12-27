@@ -233,6 +233,19 @@ async function connectByAddress(address, network) {
   let url;
   try { url = new URL(address); } catch {}
   const adapter = interfaces().find(item => item.address === network) || preferredInterface();
+  if (typeof address === "string" && require("node:net").isIPv4(address)) {
+    if (!adapter || !privateIPv4(address) || !localSubnet(address,adapter)) {
+      throw new RequestError(400,"请输入当前局域网内的 IP 地址");
+    }
+    if (!discovery || discovery.adapter?.address !== adapter.address || !discovery.tlsServer?.listening) {
+      throw new RequestError(503,"IP 连接暂不可用，请扫码或粘贴完整链接");
+    }
+    discoveryError = "";
+    void discovery.outgoing(null,address).catch(() => {
+      discoveryError = "IP 连接未完成，请确认对方已开启分享、两端已更新且处于同一局域网";
+    });
+    return;
+  }
   if (!url || url.protocol !== "http:" || url.username || url.password || url.search || url.hash ||
       !url.port || !/^\/s\/[a-f0-9]{48}$/.test(url.pathname) ||
       !privateIPv4(url.hostname) || !adapter || !localSubnet(url.hostname,adapter)) {
@@ -464,7 +477,7 @@ function state(active, admin) {
     shareId: admin ? active?.key : undefined,
     guestPath: admin ? joinedShare?.path : undefined,
     qrAvailable: admin ? Boolean(active && (!active.secure || active.publicUrl)) : undefined,
-    hostIp: !admin && active ? active.adapter.address : undefined,
+    hostIp: active?.adapter.address,
     hostName: !admin && active ? settings.nickname?.trim() || "Windows 电脑" : undefined,
     files: files.map(fileView),
     messageCount: active && !active.closing ? active.messages.size : 0,

@@ -387,6 +387,7 @@ html.message-mode, html.message-mode body { height: 100%; overflow: hidden; }
 .home-network-state { margin-top: 15px; font-size: .8125rem; color: var(--muted); }
 .flow-status { display: inline-flex; align-items: center; gap: 7px; color: var(--success); font-size: .8125rem; white-space: nowrap; }
 .flow-status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.share-ip { display: flex; margin: 8px auto 0; min-height: 40px; max-width: 100%; }
 .wait-flow { width: min(100%, 630px); padding-block: clamp(14px, calc(13vh - 62px), 40px); text-align: center; }
 .wait-flow > p { color: var(--muted); margin: 8px 0 16px; font-size: .9375rem; }
 .wait-flow > .qr { width: clamp(152px, calc(47vh - 100px), 226px); border-radius: 0; }

@@ -595,7 +595,9 @@ function pendingBrowser(active) {
 
 function browserEntry(active, req, res) {
   const ip = req.socket.remoteAddress;
-  if (active !== session || active.closing || req.headers.host !== active.browserAddress || !localSubnet(ip,active.adapter)) {
+  // HTTP clients normally omit the default port from Host.
+  const defaultHost = active.browserAddress.endsWith(":80") && req.headers.host === active.adapter.address;
+  if (active !== session || active.closing || (!defaultHost && req.headers.host !== active.browserAddress) || !localSubnet(ip,active.adapter)) {
     throw new RequestError(403,"仅允许当前局域网设备连接");
   }
   if (["/","/app.css","/join.js"].includes(req.url) && serveAsset(req,res,req.url === "/" ? "/join.html" : req.url)) return;
@@ -632,7 +634,7 @@ async function startBrowserEntry(active) {
     try {
       await bind(server,port,ip);
       active.browserServer = server;
-      active.browserAddress = ip + (port ? "" : ":" + server.address().port);
+      active.browserAddress = ip + ":" + server.address().port;
       return;
     } catch (error) {
       server.close();

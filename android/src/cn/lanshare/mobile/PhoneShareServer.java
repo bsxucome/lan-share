@@ -147,7 +147,7 @@ final class PhoneShareServer implements AutoCloseable {
         for (int port : new int[]{80,0}) {
             try {
                 browserListener = new ServerSocket(port,16,address);
-                browserHost = localIp() + (port == 80 ? "" : ":" + browserListener.getLocalPort());
+                browserHost = localIp() + ":" + browserListener.getLocalPort();
                 startListener(browserListener,browserHost);
                 break;
             } catch (IOException | SecurityException unavailable) {
@@ -403,7 +403,9 @@ final class PhoneShareServer implements AutoCloseable {
             String[] request = line.split(" ", -1);
             if (request.length != 3 || !("HTTP/1.1".equals(request[2]) || "HTTP/1.0".equals(request[2]))) return;
             Map<String, String> headers = WifiShareRelay.readHeaders(input, 16384 - line.length() - 2);
-            if (!expectedHost.equals(headers.get("host")) || headers.containsKey("transfer-encoding")) {
+            // Browsers normally omit :80 in Host even when the user types it.
+            boolean defaultHost = expectedHost.equals(browserHost) && expectedHost.endsWith(":80") && localIp().equals(headers.get("host"));
+            if ((!expectedHost.equals(headers.get("host")) && !defaultHost) || headers.containsKey("transfer-encoding")) {
                 respond(output, 403, "仅允许局域网设备访问");
                 return;
             }

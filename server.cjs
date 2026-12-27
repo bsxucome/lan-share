@@ -4,7 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs");
 const fsp = require("node:fs/promises");
-const { randomBytes, createHash } = require("node:crypto");
+const { randomBytes, randomInt, createHash } = require("node:crypto");
 const { execFile, spawn } = require("node:child_process");
 const { promisify } = require("node:util");
 const { Readable } = require("node:stream");
@@ -47,6 +47,8 @@ let discoveryError = "";
 
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
+  ["/join.html", ["join.html","text/html; charset=utf-8"]],
+  ["/join.js", ["join.js","text/javascript; charset=utf-8"]],
   ["/app.css", ["app.css", "text/css; charset=utf-8"]],
   ["/app.js", ["app.js", "text/javascript; charset=utf-8"]],
   ["/qr.js", ["qr.js", "text/javascript; charset=utf-8"]],
@@ -474,6 +476,8 @@ function state(active, admin) {
     active: Boolean(active),
     linked: Boolean(active && Date.now() - active.lastSeen < 10500),
     url: admin ? active?.publicUrl || active?.url : undefined,
+    browserAddress: admin ? active?.browserAddress : undefined,
+    browserRequest: admin && active ? pendingBrowser(active) : undefined,
     shareId: admin ? active?.key : undefined,
     guestPath: admin ? joinedShare?.path : undefined,
     qrAvailable: admin ? Boolean(active && (!active.secure || active.publicUrl)) : undefined,
@@ -583,6 +587,60 @@ function stillActive(active) {
   if (active !== session || active.closing) throw new RequestError(410, "分享已结束");
 }
 
+function pendingBrowser(active) {
+  const item = active.browserRequest;
+  if (!item || item.decision || item.until <= Date.now()) return null;
+  return {id:item.id,ip:item.ip,code:item.code};
+}
+
+function browserEntry(active, req, res) {
+  const ip = req.socket.remoteAddress;
+  if (active !== session || active.closing || req.headers.host !== active.browserAddress || !localSubnet(ip,active.adapter)) {
+    throw new RequestError(403,"仅允许当前局域网设备连接");
+  }
+  if (["/","/app.css","/join.js"].includes(req.url) && serveAsset(req,res,req.url === "/" ? "/join.html" : req.url)) return;
+  const ticket = req.headers["x-join-ticket"];
+  if (req.url !== "/join" || !/^[a-f0-9]{32}$/.test(ticket || "") || !["POST","GET"].includes(req.method)) {
+    throw new RequestError(404,"无效的加入请求");
+  }
+  const now = Date.now();
+  for (const [key,item] of active.browserTickets) {
+    if (item.until <= now) active.browserTickets.delete(key);
+  }
+  let item = active.browserTickets.get(ticket);
+  if (!item && req.method === "POST") {
+    if (pendingBrowser(active) || active.browserTickets.size >= 32 || now < active.nextBrowserRequest) {
+      throw new RequestError(429,"分享方正在处理其他申请，请稍后再试");
+    }
+    item = {id:randomBytes(16).toString("hex"),ip,code:String(randomInt(100000,1000000)),until:now+60000};
+    active.nextBrowserRequest = now + 2000;
+    active.browserTickets.set(ticket,item);
+    active.browserRequest = item;
+  }
+  if (!item || item.ip !== ip) throw new RequestError(410,"申请已过期，请重新申请");
+  if (item.decision === "deny") throw new RequestError(403,"分享方已拒绝本次申请");
+  if (item.decision === "allow") return json(res,200,{url:active.publicUrl || active.url});
+  return json(res,200,{code:item.code});
+}
+
+async function startBrowserEntry(active) {
+  active.browserTickets = new Map();
+  active.nextBrowserRequest = 0;
+  const ip = active.adapter.address;
+  for (const port of [80,0]) {
+    const server = listener((req,res) => browserEntry(active,req,res));
+    try {
+      await bind(server,port,ip);
+      active.browserServer = server;
+      active.browserAddress = ip + (port ? "" : ":" + server.address().port);
+      return;
+    } catch (error) {
+      server.close();
+      if (!port) console.error("浏览器加入暂不可用",error.code);
+    }
+  }
+}
+
 async function beginShare(address, secure = false, showQr = false) {
   if (updateInProgress()) throw new RequestError(409, "正在更新，请稍候");
   if (session || changingSession || joinedShare || joining || discovery?.pair) throw new RequestError(409, "请先结束当前分享或连接");
@@ -609,6 +667,7 @@ async function beginShare(address, secure = false, showQr = false) {
       try { await enableQr(active); }
       catch (error) { console.error("连接码分享暂不可用", error.message); }
     }
+    await startBrowserEntry(active);
     session = active;
   } catch (error) {
     if (temp) await fsp.rm(temp, {recursive: true, force: true});
@@ -639,6 +698,8 @@ async function endShare() {
   active.closing = true;
   session = null;
   discovery?.endHosting();
+  active.browserServer?.close();
+  active.browserServer?.closeAllConnections();
   active.server.closeAllConnections();
   active.qrServer?.closeAllConnections();
   active.ended = Promise.allSettled([...active.pending]).then(() => {
@@ -1219,6 +1280,18 @@ async function api(active, admin, route, req, res) {
     await selectDiscoveryAdapter(started.adapter);
     stillActive(started);
     return json(res, 200, state(started, true));
+  }
+  if (admin && route === "/browser-decision" && method === "POST") {
+    const {id, decision} = await readJson(req);
+    if (!active || !id || pendingBrowser(active)?.id !== id || !["allow","deny"].includes(decision)) {
+      throw new RequestError(410,"加入申请已失效");
+    }
+    const item = active.browserRequest;
+    if (decision === "allow") await enableQr(active);
+    stillActive(active);
+    if (pendingBrowser(active)?.id !== id) throw new RequestError(410,"加入申请已失效");
+    item.decision = decision;
+    return json(res,200,{ok:true});
   }
   if (admin && route === "/qr-enable" && method === "POST") {
     await enableQr(session);

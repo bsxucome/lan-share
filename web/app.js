@@ -533,7 +533,7 @@
     const unavailable = !current.addresses.length || !discovery?.ready && Boolean(discovery?.error);
     const searching = joinSearching && !unavailable;
     const title = unavailable ? "无法自动查找分享" : "未找到附近的分享";
-    const help = unavailable ? "可以粘贴对方的完整连接地址。" : "可直接输入分享方 IP，或让对方开启「附近设备直连」";
+    const help = unavailable ? "可以粘贴对方的完整连接地址。" : "可直接输入浏览器加入地址，或让对方开启「附近设备直连」";
     const content = devices.length ? `<div class="join-list" aria-label="找到的分享">${devices.map(device => `
       <button type="button" class="join-row" data-action="discovery-connect" data-value="${safe(device.id)}"${busy ? " disabled" : ""}>
       ${tile(device.kind === "computer" ? "monitor" : "phone")}<span class="discovery-device"><strong>${safe(device.name)}</strong><span>${safe(device.ip)}</span></span>
@@ -589,6 +589,18 @@
       control.textContent = control.dataset.value === "trusted" ? "已信任 "+discovery.trusted.length : "已屏蔽 "+discovery.blocked.length;
     }
   }
+  function updateBrowserDialog() {
+    const request = current.browserRequest;
+    const visible = dialog.querySelector(".browser-request");
+    if (dialog.open && visible && visible.dataset.id !== request?.id) dialog.close();
+    if (!request || dialog.open || current.discovery?.pairing) return;
+    dialogView("浏览器申请加入", `<div class="browser-request" data-id="${safe(request.id)}">
+      <p>请核对 ${safe(request.ip)} 浏览器上显示的号码</p>
+      <div class="pairing-code"><strong>${safe(request.code)}</strong></div>
+      <p>允许后，对方可以查看本次分享的文件和消息。</p></div>`,
+      button("拒绝","browser-deny",{value:request.id}) + button("允许加入","browser-allow",{value:request.id,type:"primary"}));
+  }
+
   function updatePairingDialog() {
     const pair = current.discovery?.pairing;
     if (!pair) {
@@ -787,7 +799,7 @@
     return `<section class="flow-card wait-flow" aria-labelledby="scan-heading">
       <h2 id="scan-heading">扫码加入分享</h2><p>两台设备需连接同一局域网</p>
       ${qrAvailable ? qr(url) : button("启用二维码","qr",{glyph:"code"})}
-      ${discovery?.ipReady && current.hostIp ? button("IP 地址 · " + safe(current.hostIp),"copy-ip",{type:"quiet share-ip",glyph:"copy"}) : ""}
+      ${current.browserAddress ? button("浏览器加入 · " + safe(current.browserAddress),"copy-ip",{type:"quiet share-ip",glyph:"copy"}) : ""}
       <button type="button" class="quiet wait-options-toggle" data-action="join-options" data-value=""
         aria-expanded="${joinOptionsOpen}" aria-controls="wait-options">其他加入方式${icon("down")}</button>
       <div id="wait-options" class="wait-options"${joinOptionsOpen ? "" : " hidden"}>
@@ -838,7 +850,7 @@
               ${current.discovery?.ready ? button("附近设备直连","discovery-prompt",{type:"pair-toggle",glyph:"wifi"}) : ""}
             </div>
             <div class="qr-box" id="qr-box"${expanded ? "" : " hidden"}>
-              ${expanded ? qr(url) + (current.discovery?.ipReady ? button("IP 地址 · " + safe(current.hostIp),"copy-ip",{type:"quiet share-ip",glyph:"copy"}) : "") + button("连接地址","address",{type:"pair-address quiet",glyph:"copy"}) : ""}
+              ${expanded ? qr(url) + (current.browserAddress ? button("浏览器加入 · " + safe(current.browserAddress),"copy-ip",{type:"quiet share-ip",glyph:"copy"}) : "") + button("连接地址","address",{type:"pair-address quiet",glyph:"copy"}) : ""}
             </div>
           </section>
           <section class="sidebar-card send-card" aria-label="发送文件">
@@ -1090,6 +1102,7 @@
       if (!settingsPage.hidden) {syncSettingsNetwork();syncTrustManager();}
       if (!mobile) {
         updatePairingDialog();
+        updateBrowserDialog();
         showUpdateProgress(current.update);
       }
       if (mobile && terminal) document.getElementById("session-message-title")?.focus();
@@ -1526,9 +1539,14 @@
         render();
         host.querySelector("#qr-box")?.scrollIntoView({block:"nearest"});
         return;
+      case "browser-deny":
+      case "browser-allow":
+        await api("/browser-decision","POST",{id:value,decision:action === "browser-allow" ? "allow" : "deny"});
+        if (dialog.querySelector(".browser-request")?.dataset.id === value) dialog.close();
+        return poll();
       case "copy-ip":
-        try { await navigator.clipboard.writeText(current.hostIp); return showNotice("IP 地址已复制"); }
-        catch { return dialogView("分享方 IP",`<input aria-label="分享方 IP" value="${safe(current.hostIp)}" readonly>`,button("关闭","close")); }
+        try { await navigator.clipboard.writeText(current.browserAddress); return showNotice("浏览器地址已复制"); }
+        catch { return dialogView("浏览器加入地址",`<input aria-label="浏览器加入地址" value="${safe(current.browserAddress)}" readonly>`,button("关闭","close")); }
       case "address":
         return dialogView("连接地址",`<p>手机和电脑需在同一局域网。</p><input id="copy-address" aria-label="连接地址" value="${safe(current.url)}" readonly>`,
           button("关闭","close") + button("复制","copy",{type:"primary",glyph:"copy"}));
@@ -1658,6 +1676,8 @@
     if (options && !options.hidden && !event.target.closest("#pairing-options, .pairing-more")) setPairingOptions(false);
   });
   dialog.addEventListener("cancel",event=>{
+    const deny = dialog.querySelector('[data-action="browser-deny"]');
+    if (deny) { event.preventDefault(); deny.click(); return; }
     const cancelUpdate = dialog.querySelector('[data-action="cancel-update"]');
     if (cancelUpdate) {
       event.preventDefault();

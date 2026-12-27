@@ -628,7 +628,31 @@ public final class MainActivity extends Activity {
         return field;
     }
     private void updateText(TextView view,String value){if(!value.contentEquals(view.getText()))view.setText(value);}
+    private android.app.AlertDialog browserDialog;
+    private PhoneShareServer.BrowserRequest shownBrowser;
+
+    private void updateBrowserRequest() {
+        PhoneShareServer server = hosted;
+        PhoneShareServer.BrowserRequest request = server == null ? null : server.pendingBrowser();
+        if (shownBrowser != request && browserDialog != null) {
+            browserDialog.dismiss();
+            browserDialog = null;
+        }
+        if (request == null || browserDialog != null || isFinishing() || isDestroyed() || !hasWindowFocus()) return;
+        shownBrowser = request;
+        browserDialog = new android.app.AlertDialog.Builder(this)
+                .setTitle("浏览器申请加入")
+                .setMessage("请核对 " + request.ip + " 浏览器上显示的号码\n\n" + request.code +
+                        "\n\n允许后，对方可以查看本次分享的文件和消息。")
+                .setNegativeButton("拒绝",(dialog,which) -> server.decideBrowser(request,false))
+                .setPositiveButton("允许加入",(dialog,which) -> server.decideBrowser(request,true))
+                .setOnCancelListener(dialog -> server.decideBrowser(request,false))
+                .show();
+        browserDialog.setCanceledOnTouchOutside(false);
+    }
+
     private void updateDiscovery(){
+        updateBrowserRequest();
         updateHomeNetwork();
         JSONObject state=discovery==null?null:discovery.snapshot();
         if(joinRoot!=null&&joinRoot.isShown())updateJoinRows(state);
@@ -2394,6 +2418,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onDestroy() {
         dismissManagerMenu();
+        if (browserDialog != null) browserDialog.dismiss();
         discoveryHandler.removeCallbacks(discoveryTick);
         discoveryHandler.removeCallbacks(joinSearchFinished);
         if(discovery!=null)connector.execute(discovery::close);

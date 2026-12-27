@@ -18,7 +18,7 @@ const desktop = path.join(stage, "LanShareDesktop.exe");
 const manifest = path.join(stage, "sea.json");
 const icon = path.join(__dirname, "windows", "LanShare.ico");
 const engine = require.resolve("postject/dist/cli.js");
-const assetFiles = ["index.html","app.css","app.js","qr.js","icon.svg"];
+const assetFiles = ["index.html","join.html","join.js","app.css","app.js","qr.js","icon.svg"];
 const assets = Object.fromEntries(assetFiles.map(file => [file,path.join(__dirname,"web",file)]));
 assets["Node.js-LICENSE.txt"] = path.join(__dirname,"licenses","Node.js-LICENSE.txt");
 assets["LanSharePicker.exe"] = picker;

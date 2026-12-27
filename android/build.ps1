@@ -37,7 +37,7 @@ $dex = (New-Item -ItemType Directory -Force "$version/dex").FullName
 $generated = (New-Item -ItemType Directory -Force "$version/generated").FullName
 $assets = (New-Item -ItemType Directory -Force "$version/assets").FullName
 Copy-Item -Path "$PSScriptRoot/assets/*" -Destination $assets
-foreach ($asset in @('index.html', 'app.css', 'app.js', 'qr.js', 'icon.svg')) {
+foreach ($asset in @('index.html', 'join.html', 'join.js', 'app.css', 'app.js', 'qr.js', 'icon.svg')) {
     Copy-Item -LiteralPath (Join-Path "$PSScriptRoot/../web" $asset) -Destination (Join-Path $assets "lan-web-$asset")
 }
 $hash = '71DE5D89341B5FCF5DD89DA7F44E84D825D0E084CDF3EC77C9ABE26B0F0CEB13'

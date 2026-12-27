@@ -48,6 +48,19 @@ final class PhoneShareServer implements AutoCloseable {
     private final String host;
     private final boolean secure;
     private ServerSocket qrListener;
+    private ServerSocket browserListener;
+    private String browserHost;
+    private final Map<String,BrowserRequest> browserTickets = new LinkedHashMap<>();
+    private BrowserRequest latestRequest;
+    private long nextRequestTime;
+
+    static final class BrowserRequest {
+        final String ip;
+        final String code = String.format(java.util.Locale.ROOT,"%06d",new java.security.SecureRandom().nextInt(900000)+100000);
+        final long until = android.os.SystemClock.elapsedRealtime()+60000;
+        Boolean allowed;
+        BrowserRequest(String ip) { this.ip = ip; }
+    }
     private String qrHost;
     private final Map<Integer,PeerIdentity> securePeers = new ConcurrentHashMap<>();
     private final String prefix = "/s/" + randomId() + randomId().substring(0, 16);
@@ -131,6 +144,16 @@ final class PhoneShareServer implements AutoCloseable {
         listener.bind(secure ? new InetSocketAddress(bound,0) : new InetSocketAddress(0), 16);
         host = bound.getHostAddress() + ":" + listener.getLocalPort();
         startListener(listener,host);
+        for (int port : new int[]{80,0}) {
+            try {
+                browserListener = new ServerSocket(port,16,address);
+                browserHost = localIp() + (port == 80 ? "" : ":" + browserListener.getLocalPort());
+                startListener(browserListener,browserHost);
+                break;
+            } catch (IOException | SecurityException unavailable) {
+                if (port == 0) android.util.Log.w("LanShare","无法开启浏览器加入",unavailable);
+            }
+        }
     }
 
     private void startListener(ServerSocket server,String expectedHost) {
@@ -299,6 +322,63 @@ final class PhoneShareServer implements AutoCloseable {
         files.put(file.id, file);
     }
 
+    String browserAddress() { return browserHost; }
+
+    synchronized BrowserRequest pendingBrowser() {
+        if (!active || latestRequest == null || latestRequest.allowed != null ||
+                latestRequest.until <= android.os.SystemClock.elapsedRealtime()) return null;
+        return latestRequest;
+    }
+
+    synchronized void decideBrowser(BrowserRequest request,boolean allow) {
+        if (request == pendingBrowser()) request.allowed = allow;
+    }
+
+    private synchronized void browserStatus(OutputStream out,String ip,String ticket,boolean create)
+            throws IOException,JSONException {
+        long now = android.os.SystemClock.elapsedRealtime();
+        java.util.Iterator<BrowserRequest> entries = browserTickets.values().iterator();
+        while (entries.hasNext()) if (entries.next().until <= now) entries.remove();
+        BrowserRequest item = browserTickets.get(ticket);
+        if (item == null && create) {
+            if (pendingBrowser()!=null || browserTickets.size()>=32 || now<nextRequestTime) {
+                respond(out,429,"分享方正在处理其他申请，请稍后再试");
+                return;
+            }
+            nextRequestTime = now + 2000;
+            item = new BrowserRequest(ip);
+            browserTickets.put(ticket,item);
+            latestRequest = item;
+        }
+        if (item == null || !ip.equals(item.ip)) respond(out,410,"申请已过期，请重新申请");
+        else if (Boolean.FALSE.equals(item.allowed)) respond(out,403,"分享方已拒绝本次申请");
+        else if (Boolean.TRUE.equals(item.allowed)) {
+            enableQr();
+            sendJson(out,200,new JSONObject().put("url",url()));
+        } else sendJson(out,200,new JSONObject().put("code",item.code));
+    }
+
+    private void browserEntry(OutputStream out,String ip,String method,String route,String ticket)
+            throws IOException,JSONException {
+        if (!active) { respond(out,410,"分享已结束"); return; }
+        if ("/join".equals(route) && ticket!=null && ticket.matches("[a-f0-9]{32}") &&
+                ("POST".equals(method) || "GET".equals(method))) {
+            browserStatus(out,ip,ticket,"POST".equals(method));
+            return;
+        }
+        if ("GET".equals(method) && ("/".equals(route) || "/app.css".equals(route) || "/join.js".equals(route))) {
+            String file = "/".equals(route) ? "join.html" : route.substring(1);
+            String type = file.endsWith(".html") ? "text/html" : file.endsWith(".js") ? "text/javascript" : "text/css";
+            try (InputStream body = app.getAssets().open("lan-web-" + file)) {
+                ByteArrayOutputStream content = new ByteArrayOutputStream();
+                copy(body,content);
+                write(out,200,type+"; charset=utf-8",Collections.emptyMap(),content.toByteArray(),false);
+            }
+            return;
+        }
+        respond(out,404,"无效的加入请求");
+    }
+
     private void accept(ServerSocket server,String expectedHost) {
         while (!server.isClosed()) {
             try {
@@ -331,6 +411,10 @@ final class PhoneShareServer implements AutoCloseable {
             String route = request[1].split("\\?", 2)[0];
             PeerIdentity securePeer = client.getInetAddress().isLoopbackAddress() ? securePeers.get(client.getPort()) : null;
             String peerIp = securePeer == null ? client.getInetAddress().getHostAddress() : securePeer.ip;
+            if (expectedHost.equals(browserHost)) {
+                browserEntry(output,peerIp,method,route,headers.get("x-join-ticket"));
+                return;
+            }
             int asset = asset(route);
             if (asset >= 0 && ("GET".equals(method) || "HEAD".equals(method))) {
                 try (InputStream body = app.getAssets().open("lan-web-" + ASSETS[asset])) {
@@ -637,6 +721,7 @@ final class PhoneShareServer implements AutoCloseable {
 
     void stopAcceptingTransfers() {
         active = false;
+        if (browserListener!=null) try { browserListener.close(); } catch(IOException ignored) {}
         for (Socket socket : sockets) closeSocket(socket);
     }
 

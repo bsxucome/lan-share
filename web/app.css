@@ -647,3 +647,10 @@ dialog.phone-sheet { position:fixed; inset:auto 0 0; margin:0 auto; width:100%; 
   button,.button,select { min-height: 44px; }
   .icon-button { width: 44px; }
 }
+
+.browser-entry { display: grid; place-items: center; min-height: 100dvh; padding: 20px; background: var(--paper); }
+.browser-entry main { width: min(100%, 380px); margin: auto; padding: 32px 24px; background: var(--surface); border-radius: 20px; text-align: center; }
+.browser-entry h1 { font-size: 24px; }
+.browser-entry p { margin: 12px 0; line-height: 1.6; color: var(--muted); }
+.browser-entry strong { font-size: 32px; letter-spacing: .15em; }
+.browser-entry button { width: 100%; margin-top: 12px; }

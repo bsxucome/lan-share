@@ -456,24 +456,23 @@ final class PhoneHostView extends LinearLayout {
     }
 
     private boolean canJoinByIp() {
-        JSONObject state = discovery.get();
-        return state != null && state.optBoolean("ipReady");
+        return share.browserAddress() != null;
     }
 
     private TextView ipControl() {
-        String ip = share.localIp();
-        TextView view = label("IP 地址 · " + ip, 15, true);
+        String ip = canJoinByIp() ? share.browserAddress() : share.localIp();
+        TextView view = label("浏览器加入 · " + ip, 15, true);
         view.setTextColor(ACCENT);
         view.setGravity(Gravity.CENTER);
         view.setCompoundDrawablesRelative(null,null,menuIcon(R.drawable.ic_copy_message,16,MUTED),null);
         view.setCompoundDrawablePadding(dp(7));
         view.setBackground(new RippleDrawable(ColorStateList.valueOf(0x18233d52),null,block(Color.WHITE,10,false)));
         view.setFocusable(true);
-        view.setContentDescription("复制分享方 IP 地址，" + ip);
+        view.setContentDescription("复制浏览器加入地址，" + ip);
         view.setOnClickListener(v -> {
             ClipboardManager clipboard = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
-            clipboard.setPrimaryClip(ClipData.newPlainText("分享方 IP",ip));
-            if (android.os.Build.VERSION.SDK_INT < 33) Toast.makeText(getContext(),"IP 地址已复制",Toast.LENGTH_SHORT).show();
+            clipboard.setPrimaryClip(ClipData.newPlainText("浏览器地址",ip));
+            if (android.os.Build.VERSION.SDK_INT < 33) Toast.makeText(getContext(),"浏览器地址已复制",Toast.LENGTH_SHORT).show();
         });
         view.setVisibility(canJoinByIp() ? VISIBLE : GONE);
         return view;
